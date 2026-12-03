@@ -155,8 +155,11 @@ async function pageUrl(send: Send): Promise<string> {
  */
 export async function holdPressAndHoldButton({
   send,
+  on,
 }: {
   send: Send;
+  /** Subscribes to an event of the bound page's session; returns the unsubscribe. */
+  on: (event: string, listener: () => void) => () => void;
 }): Promise<PressAndHoldResult | false> {
   await send("DOM.enable");
   const found = await liveChallenge(send);
@@ -188,36 +191,116 @@ export async function holdPressAndHoldButton({
   await send("Input.dispatchMouseEvent", { type: "mousePressed", ...button });
   const startUrl = await pageUrl(send);
   const t0 = Date.now();
-  let state: ChallengeState = "holding";
-  while (Date.now() - t0 < MAX_HOLD_MS) {
-    await pause(250, 250);
-    // A held real mouse still trembles; a frozen cursor is a tell. Keep the
-    // jitter to a pixel so the press never leaves the button.
-    await send("Input.dispatchMouseEvent", {
-      type: "mouseMoved",
-      x: x + Math.random() * 2 - 1,
-      y: y + Math.random() * 2 - 1,
-    }).catch(() => {});
-    state = await challengeState(send);
-    if (state !== "holding") break;
-    if ((await pageUrl(send)) !== startUrl) {
-      state = "gone";
-      break;
+  // A held real mouse still trembles; a frozen cursor is a tell. Keep the
+  // jitter to a pixel so the press never leaves the button. The tremor keeps
+  // a human rhythm; the challenge's answer is read from its own DOM changes.
+  let holding = true;
+  const tremor = (async () => {
+    while (holding) {
+      await pause(250, 250);
+      if (!holding) break;
+      await send("Input.dispatchMouseEvent", {
+        type: "mouseMoved",
+        x: x + Math.random() * 2 - 1,
+        y: y + Math.random() * 2 - 1,
+      }).catch(() => {});
     }
-  }
+  })();
+  const outcome = await watchUntil(
+    on,
+    async () => {
+      const now = await challengeState(send);
+      if (now !== "holding") return now;
+      return (await pageUrl(send)) !== startUrl ? "gone" : null;
+    },
+    MAX_HOLD_MS
+  );
+  holding = false;
+  await tremor;
+  const state: ChallengeState = outcome ?? "holding";
   const heldMs = Date.now() - t0;
   // "Completed, please wait" registers before the release should come.
   if (state === "completed") await pause(500, 500);
   await send("Input.dispatchMouseEvent", { type: "mouseReleased", ...button });
-  let cleared = state === "gone";
-  if (state !== "failed") {
-    const deadline = Date.now() + SETTLE_MS;
-    while (!cleared && Date.now() < deadline) {
-      await delay(200);
-      cleared =
-        (await pageUrl(send)) !== startUrl ||
-        (await challengeState(send)) === "gone";
-    }
-  }
+  const cleared =
+    state === "gone" ||
+    (state !== "failed" && (await challengeLeaves(send, on, startUrl)));
   return { heldMs, completed: state === "completed", cleared };
+}
+
+/** Page and DOM events after which the challenge's state can have changed.
+ *  DOM.getDocument (depth -1, pierce) has made its nodes known, so Chrome
+ *  reports their changes, shadow roots and frames included. */
+const STATE_EVENTS = [
+  "Page.frameNavigated",
+  "DOM.documentUpdated",
+  "DOM.childNodeInserted",
+  "DOM.childNodeRemoved",
+  "DOM.attributeModified",
+  "DOM.characterDataModified",
+];
+
+/**
+ * Re-runs `check` on each state event, one at a time, until it returns a value
+ * or `timeoutMs` passes (null).
+ */
+async function watchUntil<T>(
+  on: (event: string, listener: () => void) => () => void,
+  check: () => Promise<T | null>,
+  timeoutMs: number
+): Promise<T | null> {
+  const { promise, resolve } = Promise.withResolvers<T | null>();
+  let done = false;
+  let running = false;
+  let pending = false;
+  // One check at a time; events during a check run one more after it.
+  const recheck = async () => {
+    if (running) {
+      pending = true;
+      return;
+    }
+    running = true;
+    do {
+      pending = false;
+      const value = await check().catch(() => null);
+      if (value !== null) {
+        done = true;
+        resolve(value);
+      }
+    } while (pending && !done);
+    running = false;
+  };
+  const offs = STATE_EVENTS.map((event) =>
+    on(event, () => {
+      if (!done) void recheck();
+    })
+  );
+  const timer = setTimeout(() => resolve(null), timeoutMs);
+  void recheck();
+  try {
+    return await promise;
+  } finally {
+    done = true;
+    clearTimeout(timer);
+    for (const off of offs) off();
+  }
+}
+
+/** True once the page navigates away from `startUrl` or the challenge frame
+ *  goes, within SETTLE_MS. */
+async function challengeLeaves(
+  send: Send,
+  on: (event: string, listener: () => void) => () => void,
+  startUrl: string
+): Promise<boolean> {
+  const left = await watchUntil(
+    on,
+    async () =>
+      (await pageUrl(send)) !== startUrl ||
+      (await challengeState(send)) === "gone"
+        ? true
+        : null,
+    SETTLE_MS
+  );
+  return left === true;
 }

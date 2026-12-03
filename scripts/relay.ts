@@ -78,7 +78,12 @@ type Message = {
   id?: number;
   method?: string;
   sessionId?: string;
-  params?: { sessionId?: string; guid?: string; state?: string };
+  params?: {
+    sessionId?: string;
+    guid?: string;
+    state?: string;
+    targetInfo?: { targetId: string; type: string; url: string };
+  };
   result?: { sessionId?: string; targetId?: string };
   error?: { message: string };
 };
@@ -107,6 +112,8 @@ let idle: ReturnType<typeof setTimeout> | undefined;
 let stopping: Promise<never> | undefined;
 let nextId = 1;
 let busy = false;
+/** Listeners for the relay's own browser-level events (no sessionId). */
+const browserEvents = new Set<(message: Message) => void>();
 
 const send = (command: Command, request?: Request) => {
   const id = nextId++;
@@ -235,6 +242,8 @@ upstream.addEventListener("message", (event) => {
   const guid = message.params?.guid;
   if (chrome && guid && message.method?.startsWith("Browser.download"))
     trackDownload(chrome, { guid, state: message.params?.state });
+  if (!message.sessionId)
+    for (const listener of browserEvents) listener(message);
   const owner = message.sessionId ? owners.get(message.sessionId) : undefined;
   if (!owner) return;
   const child = message.params?.sessionId;
@@ -249,16 +258,35 @@ upstream.addEventListener("message", (event) => {
 // The session's tab in an app is its main window: the first page that is not
 // DevTools, which an app opens a moment after CDP is ready.
 async function appWindow() {
-  for (const deadline = Date.now() + 30_000; Date.now() < deadline; ) {
-    const { result } = await call({ method: "Target.getTargets" });
-    const { targetInfos = [] } = (result ?? {}) as {
-      targetInfos?: { targetId: string; type: string; url: string }[];
-    };
-    const page = targetInfos.find(
-      ({ type, url }) => type === "page" && !url.startsWith("devtools://")
-    );
-    if (page) return page.targetId;
-    await delay(250);
+  // Target discovery reports every existing target, then each new one or
+  // change, so the window is found the moment it exists.
+  const { promise, resolve } = Promise.withResolvers<string | null>();
+  const onTarget = ({ method, params }: Message) => {
+    const info = params?.targetInfo;
+    if (
+      (method === "Target.targetCreated" ||
+        method === "Target.targetInfoChanged") &&
+      info?.type === "page" &&
+      !info.url.startsWith("devtools://")
+    )
+      resolve(info.targetId);
+  };
+  browserEvents.add(onTarget);
+  const timer = setTimeout(() => resolve(null), 30_000);
+  try {
+    await call({
+      method: "Target.setDiscoverTargets",
+      params: { discover: true },
+    });
+    const targetId = await promise;
+    if (targetId) return targetId;
+  } finally {
+    clearTimeout(timer);
+    browserEvents.delete(onTarget);
+    await call({
+      method: "Target.setDiscoverTargets",
+      params: { discover: false },
+    });
   }
   throw new Error(`${config.app?.name} opened no window within 30 seconds`);
 }

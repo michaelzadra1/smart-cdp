@@ -199,45 +199,69 @@ export function snapshotInPage(
     "TR",
     "UL",
   ]);
+  const inlineSeparatorDisplay = new Set([
+    "inline-block",
+    "inline-flex",
+    "inline-grid",
+    "inline-table",
+    "table-cell",
+  ]);
   const extractVisibleText = (start: Node | null, limit: number) => {
     if (!start || limit <= 0) return { text: "", truncated: false };
     const chunks: string[] = [];
     let len = 0;
     let truncated = false;
+    let pendingSpace = false;
+    const pushNewline = () => {
+      if (chunks.length && chunks[chunks.length - 1] !== "\n") {
+        chunks.push("\n");
+        len += 1;
+      }
+      pendingSpace = false;
+    };
     const walk = (node: Node) => {
       if (truncated) return;
       if (node.nodeType === 3) {
         const piece = (node.nodeValue ?? "").replace(/[ \t\r\n]+/g, " ");
-        if (piece.trim()) {
-          if (chunks.length && chunks[chunks.length - 1] !== "\n") {
-            chunks.push(" ");
-            len += 1;
+        const trimmed = piece.trim();
+        if (!trimmed) {
+          if (piece && chunks.length && chunks[chunks.length - 1] !== "\n") {
+            pendingSpace = true;
           }
-          const trimmed = piece.trim();
-          chunks.push(trimmed);
-          len += trimmed.length;
-          if (len > limit) truncated = true;
+          return;
         }
+        if (
+          (pendingSpace || piece.startsWith(" ")) &&
+          chunks.length &&
+          chunks[chunks.length - 1] !== "\n"
+        ) {
+          chunks.push(" ");
+          len += 1;
+        }
+        chunks.push(trimmed);
+        len += trimmed.length;
+        pendingSpace = piece.endsWith(" ");
+        if (len > limit) truncated = true;
         return;
       }
       if (node.nodeType !== 1) return;
       const el = node as HTMLElement;
-      if (skipTags.has(el.tagName) || el.hidden) return;
+      const tag = el.tagName.toUpperCase();
+      if (skipTags.has(tag) || el.hidden) return;
       const style = getComputedStyle(el);
       if (style.display === "none" || style.visibility === "hidden") return;
-      const block = blockTags.has(el.tagName);
-      if (block && chunks.length && chunks[chunks.length - 1] !== "\n") {
-        chunks.push("\n");
-        len += 1;
-      }
+      const block = blockTags.has(tag);
+      const inlineBox = !block && inlineSeparatorDisplay.has(style.display);
+      if (block) pushNewline();
+      else if (inlineBox && chunks.length && chunks[chunks.length - 1] !== "\n")
+        pendingSpace = true;
       for (let child = el.firstChild; child; child = child.nextSibling) {
         walk(child);
         if (truncated) return;
       }
-      if (block && chunks.length && chunks[chunks.length - 1] !== "\n") {
-        chunks.push("\n");
-        len += 1;
-      }
+      if (block) pushNewline();
+      else if (inlineBox && chunks.length && chunks[chunks.length - 1] !== "\n")
+        pendingSpace = true;
     };
     walk(start);
     const joined = chunks
@@ -472,7 +496,7 @@ export function pagePreviewInPage(): { title: string; text: string } {
     }
     if (node.nodeType !== 1) return;
     const el = node as HTMLElement;
-    if (skipTags.has(el.tagName) || el.hidden) return;
+    if (skipTags.has(el.tagName.toUpperCase()) || el.hidden) return;
     const style = getComputedStyle(el);
     if (style.display === "none" || style.visibility === "hidden") return;
     for (let child = el.firstChild; child; child = child.nextSibling) {

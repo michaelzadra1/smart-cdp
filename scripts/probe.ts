@@ -54,12 +54,19 @@ import type { RelayConfig, RelayState, RelayStatus } from "./relay";
 import { clickTurnstileCheckbox } from "./turnstile";
 
 type Commands = ProtocolMappingApi.Commands;
+type Events = ProtocolMappingApi.Events;
 
 /** Sends a CDP command to the bound page. */
 export type Send = <M extends keyof Commands>(
   method: M,
   params?: Commands[M]["paramsType"][0]
 ) => Promise<Commands[M]["returnType"]>;
+
+/** Subscribes to a CDP event on the bound page; returns an unsubscribe fn and cleans up on exit. */
+export type OnEvent = <E extends keyof Events>(
+  event: E,
+  listener: (params: Events[E][0]) => void
+) => () => void;
 
 /** Runs a self-contained page function with JSON arguments; returns its value. */
 export type Evaluate = <A extends unknown[], R>(
@@ -69,15 +76,19 @@ export type Evaluate = <A extends unknown[], R>(
 
 type PollOptions<A> = { args?: A; timeoutMs?: number; intervalMs?: number };
 
+type WaitForValue<R> = R extends Node ? true : R;
+
 export type WaitFor = <A extends unknown[], R>(
   fn: (...args: A) => R,
   options?: PollOptions<A>
-) => Promise<Awaited<R>>;
+) => Promise<WaitForValue<Awaited<R>>>;
+
+type ClickOptions<A> = PollOptions<A> & { human?: boolean };
 
 /** Waits for the element, then presses it with trusted CDP mouse input. */
 export type Click = <A extends unknown[]>(
   target: string | ((...args: A) => Element | null | undefined),
-  options?: PollOptions<A>
+  options?: ClickOptions<A>
 ) => Promise<void>;
 
 type SettleOptions = {
@@ -116,9 +127,13 @@ type SnapshotOptions = {
 /** Compact page overview: normalized visible text + visible interactive controls with click() selectors. */
 export type Snapshot = (options?: SnapshotOptions) => Promise<PageSnapshot>;
 
-type TypeOptions = { fast?: boolean };
+type TypeOptions = { fast?: boolean; human?: boolean };
 
-type FillOptions<A> = PollOptions<A> & { fast?: boolean; clear?: boolean };
+type FillOptions<A> = PollOptions<A> & {
+  fast?: boolean;
+  human?: boolean;
+  clear?: boolean;
+};
 
 /** Clicks the element, clears it with trusted Meta+a + Backspace (unless clear: false), then types text. */
 export type Fill = <A extends unknown[]>(
@@ -183,6 +198,7 @@ export type Screenshot = (
 /** Page-bound helpers shared by the main tab and any background tab opened with `withTab`. */
 export type PageContext = {
   send: Send;
+  on: OnEvent;
   sessionId: string;
   targetId: string;
   evaluate: Evaluate;
@@ -209,6 +225,7 @@ export type WithTab = <T>(fn: (tab: PageContext) => Promise<T>) => Promise<T>;
 export type ProbeContext = PageContext & {
   cdp: CdpClient;
   withTab: WithTab;
+  sleep: (ms: number) => Promise<void>;
 };
 
 export type Probe<T = unknown> = (context: ProbeContext) => Promise<T>;
@@ -216,13 +233,21 @@ export type Probe<T = unknown> = (context: ProbeContext) => Promise<T>;
 const SESSION_IDLE_MS = 30 * 60 * 1000;
 
 const POLL_OPTIONS = ["args", "timeoutMs", "intervalMs"];
+const CLICK_OPTIONS = ["args", "timeoutMs", "intervalMs", "human"];
 const SETTLE_OPTIONS = ["quietMs", "timeoutMs", "maxInFlight"];
 const GOTO_OPTIONS = ["wait", "quietMs", "timeoutMs", "maxInFlight"];
 const GOTO_WAITS = new Set<GotoWait>(["settle", "dom", "load", "none"]);
 const SNAPSHOT_OPTIONS = ["selector", "maxText", "maxElements"];
 const SCROLL_OPTIONS = ["x", "y", "to", "selector"];
-const TYPE_OPTIONS = ["fast"];
-const FILL_OPTIONS = ["args", "timeoutMs", "intervalMs", "fast", "clear"];
+const TYPE_OPTIONS = ["fast", "human"];
+const FILL_OPTIONS = [
+  "args",
+  "timeoutMs",
+  "intervalMs",
+  "fast",
+  "human",
+  "clear",
+];
 const RESPONSE_OPTIONS = ["timeoutMs", "body"];
 const SCREENSHOT_FORMATS: Record<string, "png" | "jpeg" | "webp"> = {
   ".png": "png",
@@ -242,6 +267,10 @@ function knownOptions(name: string, options: object, known: string[]) {
 class ReturnedNodeError extends Error {
   override message =
     "The page function returned a DOM element, which cannot leave the page: return its text or attributes, or a boolean such as !!document.querySelector(...)";
+}
+
+class TabClosedError extends Error {
+  override message = "waitForResponse: tab closed";
 }
 
 const usage = `Usage: bun <skill>/scripts/probe.ts [options] < probe.js
@@ -286,10 +315,12 @@ open (idle exit after 5 minutes), so Chrome asks to allow debugging only once.
 CHROME_BIN overrides executable discovery. Requires macOS, Bun and Chrome.
 stdin is an async JavaScript function body. --file paths resolve from your cwd;
 type a --file probe with the ProbeContext type exported by probe.ts.
-Context: { cdp, send, sessionId, targetId, evaluate, goto, settle, waitFor,
+Context: { cdp, send, on, sessionId, targetId, evaluate, goto, settle, waitFor,
   waitForResponse, snapshot, scroll, screenshot, click, fill, type, press,
-  withTab, clickRecaptchaCheckbox, clickTurnstileCheckbox, holdPressAndHoldButton }
-send(method, params) addresses the bound page. cdp is the browser-level CDP client.
+  withTab, sleep, clickRecaptchaCheckbox, clickTurnstileCheckbox, holdPressAndHoldButton }
+send(method, params) addresses the bound page. on(event, fn) subscribes to a
+  page-scoped CDP event (returns unsubscribe; cleans up on exit; Network and Page
+  are already enabled). cdp is the browser-level CDP client.
 evaluate(fn, ...args) serializes a self-contained page function and JSON arguments,
 and returns its JSON value; a returned DOM element throws.
 goto(url, { wait = "settle", quietMs, timeoutMs, maxInFlight }) navigates and waits:
@@ -299,21 +330,28 @@ settle({ quietMs = 300, timeoutMs = 5000, maxInFlight = 0 }) waits event-driven
 until the document is parsed and at most maxInFlight non-streaming requests remain
 open for quietMs; false on timeout.
 waitForResponse(match, { timeoutMs = 15000, body = true }) waits event-driven for a
-matching network response to finish loading and returns { url, status, headers, mimeType, body, json }.
+matching network response (including 3xx redirects) to finish loading and returns
+{ url, status, headers, mimeType, body, json }; rejects immediately with status on
+CORS or network failure.
 snapshot({ selector, maxText = 3000, maxElements = 60 }) returns normalized page
 text plus visible interactive elements with verified CSS selectors for click().
 screenshot(path, { fullPage }) saves a .png, .jpg or .webp, creating its folder,
 and returns its path.
 waitFor(fn, { args, timeoutMs = 15000, intervalMs = 250 }) returns fn's first truthy
-value, event-driven on DOM/page changes with host fallback; survives redirects.
-click(selector | fn, { args, timeoutMs = 10000, intervalMs = 150 }) waits event-driven
-until visible and uncovered, then sends trusted mouse input.
-fill(selector | fn, text, { args, timeoutMs, fast, clear }) clicks, clears with
+value (true for a matched DOM node), event-driven on DOM/page changes with host
+fallback; survives redirects.
+click(selector | fn, { args, timeoutMs = 10000, intervalMs = 150, human }) waits
+event-driven until visible and uncovered, then sends trusted mouse input
+(human: true moves along a curved pointer path for bot-sensitive forms).
+fill(selector | fn, text, { args, timeoutMs, fast, human, clear }) clicks, clears with
 trusted Meta+a + Backspace, and types text.
-type(text, { fast }) sends trusted keystrokes (or instant Input.insertText with fast: true).
+type(text, { fast, human }) sends trusted keystrokes (fast: true uses instant
+Input.insertText; human: true uses 65-175 ms keystroke pacing).
 press(key) presses a named key ("Enter"), US char ("-"), or chord ("Meta+a", "Shift+Tab").
 withTab(async (tab) => ...) opens a background tab with the same page helpers for
 parallel multi-URL work and closes it in finally.
+sleep(ms) pauses for ms milliseconds (use only for loop pacing or scroll dwell,
+not instead of waitFor/waitForResponse/settle).
 Returns JSON on stdout. Lifecycle diagnostics go to stderr.
 `;
 
@@ -774,6 +812,10 @@ export async function runProbe<T = unknown>(
   let cdp: CdpClient | undefined;
   let cleaning: Promise<void> | undefined;
   let closing = false;
+  // A launch still waiting for Chrome's endpoint when the probe stops (a
+  // timeout under load) must stop the Chrome it spawned, not orphan it.
+  const launchAbort = new AbortController();
+  let launching: Promise<Chrome> | undefined;
   const openTabs = new Set<{
     targetId: string;
     sessionId?: string;
@@ -784,6 +826,8 @@ export async function runProbe<T = unknown>(
   const cleanup = () => {
     cleaning ??= (async () => {
       closing = true;
+      launchAbort.abort();
+      chrome ??= await launching?.catch(() => undefined);
       // A command Chrome never answered usually names why a probe hung: a
       // target paused by waitForDebuggerOnStart answers nothing until resumed.
       const waiting = cdp?.unanswered() ?? [];
@@ -844,7 +888,12 @@ export async function runProbe<T = unknown>(
   // temp profile. Closing the transport rejects every unanswered command;
   // cleanup lists those.
   const unhandled = (error: unknown) => {
-    if (closing && error instanceof CdpConnectionClosedError) return;
+    if (
+      closing &&
+      (error instanceof CdpConnectionClosedError ||
+        error instanceof TabClosedError)
+    )
+      return;
     console.error(`Unhandled rejection in probe code: ${errorText(error)}`);
   };
   process.once("SIGINT", interrupt);
@@ -866,12 +915,14 @@ export async function runProbe<T = unknown>(
       endpoint = session.url;
     }
     if (!endpoint) {
-      chrome = await launchChrome({
+      launching = launchChrome({
         headless: options.headless,
         profile: options.profile,
         keepClient: true,
         log: console.error,
+        signal: launchAbort.signal,
       });
+      chrome = await launching;
       endpoint = chrome.endpoint ?? "";
     }
     try {
@@ -978,6 +1029,18 @@ export async function runProbe<T = unknown>(
       const send: Send = (method, params) =>
         client.send(method, params ?? {}, boundSessionId);
       const disposers = new Set<() => void>();
+      let pointer: { x: number; y: number } | undefined;
+      const on: OnEvent = (event, listener) => {
+        const scoped = `${event}.${boundSessionId}`;
+        const wrapped = (params: unknown) => listener(params as never);
+        client.on(scoped, wrapped);
+        const off = () => {
+          disposers.delete(off);
+          client.off(scoped, wrapped);
+        };
+        disposers.add(off);
+        return off;
+      };
       // "Leave site?" blocks Page.navigate and every command after it until
       // someone answers, and a real CDP click is enough to arm it. A personal
       // session's host answers for its tab, including while the tab closes.
@@ -1064,12 +1127,20 @@ export async function runProbe<T = unknown>(
         return `; page ${parts.join(" ")}`;
       };
       const visibleControlsHint = async () => {
-        const snap = (await Promise.race([
-          evaluateOnce(inPageCall(snapshotInPage, null, 0, 10)).catch(
-            () => null
-          ),
-          delay(1000, null, { ref: false }),
-        ])) as PageSnapshot | null;
+        const read = (rootSelector: string | null) =>
+          Promise.race([
+            evaluateOnce(inPageCall(snapshotInPage, rootSelector, 0, 10)).catch(
+              () => null
+            ),
+            delay(1000, null, { ref: false }),
+          ]) as Promise<PageSnapshot | null>;
+        const mainSnap = await read("main, [role='main']");
+        const snap =
+          mainSnap &&
+          Array.isArray(mainSnap.elements) &&
+          mainSnap.elements.length
+            ? mainSnap
+            : await read(null);
         if (!snap || !Array.isArray(snap.elements) || !snap.elements.length)
           return "";
         const items = snap.elements.map((el) => {
@@ -1182,7 +1253,8 @@ export async function runProbe<T = unknown>(
       // gets there first. A new document ends a watch, so it is re-installed.
       const watch = async (
         expression: string,
-        ended: AbortSignal
+        ended: AbortSignal,
+        allowNode = false
       ): Promise<{ value: unknown } | undefined> => {
         while (!ended.aborted) {
           let objectId: string | undefined;
@@ -1206,7 +1278,10 @@ export async function runProbe<T = unknown>(
               returnByValue: true,
             });
             const outcome: WatchResult = result.value;
-            if (outcome && "node" in outcome) throw new ReturnedNodeError();
+            if (outcome && "node" in outcome) {
+              if (allowNode) return { value: true };
+              throw new ReturnedNodeError();
+            }
             if (outcome) return { value: outcome.value };
             break;
           } catch (error) {
@@ -1233,7 +1308,11 @@ export async function runProbe<T = unknown>(
         const timeoutMs = opts.timeoutMs ?? 15000;
         const intervalMs = opts.intervalMs ?? 250;
         const ended = new AbortController();
-        const watching = watch(inPageCall(watchInPage, fn, args), ended.signal);
+        const watching = watch(
+          inPageCall(watchInPage, fn, args),
+          ended.signal,
+          true
+        );
         // Without a watch, as on a page with scripts off, the poll alone answers.
         const changed = watching.then((found) =>
           found ? found.value : new Promise<never>(() => {})
@@ -1243,7 +1322,12 @@ export async function runProbe<T = unknown>(
           return (await Promise.race([
             poll(
               "waitFor",
-              () => evaluateValue(fn, args),
+              async () => {
+                const res = await evaluateOnce(
+                  inPageCall(returnByValueInPage, fn, args)
+                );
+                return res.node ? true : res.value;
+              },
               opts,
               { timeoutMs: 15000, intervalMs: 250 },
               Boolean,
@@ -1284,7 +1368,11 @@ export async function runProbe<T = unknown>(
               : "matching response";
 
         return new Promise<CapturedResponse>((resolve, reject) => {
-          const methods = new Map<string, string>();
+          const requests = new Map<string, { url: string; method: string }>();
+          const extraInfo = new Map<
+            string,
+            { statusCode: number; headers: Record<string, string> }
+          >();
           const finished = new Set<string>();
           const pendingMatch = new Map<
             string,
@@ -1301,6 +1389,10 @@ export async function runProbe<T = unknown>(
             clearTimeout(deadline);
             disposers.delete(onDispose);
             client.off(`Network.requestWillBeSent.${boundSessionId}`, onReq);
+            client.off(
+              `Network.responseReceivedExtraInfo.${boundSessionId}`,
+              onExtra
+            );
             client.off(`Network.responseReceived.${boundSessionId}`, onResp);
             client.off(`Network.loadingFinished.${boundSessionId}`, onFin);
             client.off(`Network.loadingFailed.${boundSessionId}`, onFail);
@@ -1316,8 +1408,7 @@ export async function runProbe<T = unknown>(
             else reject(outcome.err);
           };
 
-          const onDispose = () =>
-            finish({ err: new Error("waitForResponse: tab closed") });
+          const onDispose = () => finish({ err: new TabClosedError() });
 
           const readAndResolve = async (
             requestId: string,
@@ -1358,12 +1449,51 @@ export async function runProbe<T = unknown>(
           const onReq = ({
             requestId,
             request,
+            redirectResponse,
           }: {
             requestId: string;
-            request: { method: string };
+            request: { url: string; method: string };
+            redirectResponse?: {
+              url: string;
+              status: number;
+              headers?: Record<string, string>;
+              mimeType?: string;
+            };
           }) => {
-            methods.set(requestId, request.method);
+            if (done) return;
+            const prevMethod = requests.get(requestId)?.method;
+            if (redirectResponse) {
+              const info = {
+                url: redirectResponse.url,
+                status: redirectResponse.status,
+                headers: redirectResponse.headers ?? {},
+                mimeType: redirectResponse.mimeType ?? "",
+              };
+              if (matches({ ...info, method: prevMethod ?? request.method })) {
+                finish({
+                  ok: wantBody ? { ...info, body: "" } : info,
+                });
+                return;
+              }
+            }
+            requests.set(requestId, {
+              url: request.url,
+              method: request.method,
+            });
             finished.delete(requestId);
+          };
+
+          const onExtra = ({
+            requestId,
+            statusCode,
+            headers,
+          }: {
+            requestId: string;
+            statusCode: number;
+            headers?: Record<string, string>;
+          }) => {
+            if (done) return;
+            extraInfo.set(requestId, { statusCode, headers: headers ?? {} });
           };
 
           const onResp = ({
@@ -1379,7 +1509,7 @@ export async function runProbe<T = unknown>(
             };
           }) => {
             if (done) return;
-            const method = methods.get(requestId);
+            const method = requests.get(requestId)?.method;
             const info = {
               url: response.url,
               status: response.status,
@@ -1407,9 +1537,11 @@ export async function runProbe<T = unknown>(
           const onFail = ({
             requestId,
             errorText: reason,
+            corsErrorStatus,
           }: {
             requestId: string;
             errorText?: string;
+            corsErrorStatus?: { corsError?: string };
           }) => {
             if (done) return;
             const info = pendingMatch.get(requestId);
@@ -1418,6 +1550,37 @@ export async function runProbe<T = unknown>(
               finish({
                 err: new Error(
                   `waitForResponse: ${info.url} failed (${reason || "network error"})`
+                ),
+              });
+              return;
+            }
+            // A CORS-blocked response (such as a bot-manager 403 with no ACAO
+            // header) fires loadingFailed without responseReceived; fail fast
+            // with its HTTP status instead of timing out.
+            const req = requests.get(requestId);
+            if (!req) return;
+            const extra = extraInfo.get(requestId);
+            const status = extra?.statusCode ?? 0;
+            if (
+              matches({
+                url: req.url,
+                status,
+                method: req.method,
+                mimeType: "",
+              })
+            ) {
+              const detail = [
+                status ? `HTTP ${status}` : "",
+                corsErrorStatus?.corsError
+                  ? `CORS: ${corsErrorStatus.corsError}`
+                  : "",
+                reason || "network error",
+              ]
+                .filter(Boolean)
+                .join(", ");
+              finish({
+                err: new Error(
+                  `waitForResponse: ${req.url} failed (${detail})`
                 ),
               });
             }
@@ -1434,6 +1597,10 @@ export async function runProbe<T = unknown>(
           );
           disposers.add(onDispose);
           client.on(`Network.requestWillBeSent.${boundSessionId}`, onReq);
+          client.on(
+            `Network.responseReceivedExtraInfo.${boundSessionId}`,
+            onExtra
+          );
           client.on(`Network.responseReceived.${boundSessionId}`, onResp);
           client.on(`Network.loadingFinished.${boundSessionId}`, onFin);
           client.on(`Network.loadingFailed.${boundSessionId}`, onFail);
@@ -1576,7 +1743,8 @@ export async function runProbe<T = unknown>(
         return file;
       };
       const click: Click = async (target, opts = {}) => {
-        knownOptions("click", opts, POLL_OPTIONS);
+        knownOptions("click", opts, CLICK_OPTIONS);
+        const { human, ...pollOpts } = opts;
         const [find, args, label] =
           typeof target === "string"
             ? [
@@ -1591,7 +1759,7 @@ export async function runProbe<T = unknown>(
                 [target],
                 target,
               ]
-            : [target, opts.args ?? [], "the element"];
+            : [target, pollOpts.args ?? [], "the element"];
         const checkPoint = () =>
           evaluateOnce(
             inPageCall(
@@ -1602,12 +1770,13 @@ export async function runProbe<T = unknown>(
           );
         const isPoint = (value: unknown) =>
           typeof value === "object" && value !== null && "x" in value;
+        const pressOpts = human ? { human: true, from: pointer } : undefined;
         let initialLast: unknown;
         let initialError: Error | undefined;
         try {
           const immediate = await checkPoint();
           if (isPoint(immediate)) {
-            await pressAt(send, immediate as Point);
+            pointer = await pressAt(send, immediate as Point, pressOpts);
             return;
           }
           initialLast = immediate;
@@ -1620,8 +1789,8 @@ export async function runProbe<T = unknown>(
             throw failure;
           initialError = failure;
         }
-        const timeoutMs = opts.timeoutMs ?? 10000;
-        const intervalMs = opts.intervalMs ?? 150;
+        const timeoutMs = pollOpts.timeoutMs ?? 10000;
+        const intervalMs = pollOpts.intervalMs ?? 150;
         const ended = new AbortController();
         const watching = watch(
           inPageCall(
@@ -1643,7 +1812,7 @@ export async function runProbe<T = unknown>(
             poll(
               "click",
               checkPoint,
-              opts,
+              pollOpts,
               { timeoutMs: 10000, intervalMs: 150 },
               isPoint,
               async (last, error) => {
@@ -1670,20 +1839,24 @@ export async function runProbe<T = unknown>(
             delay(1000, undefined, { ref: false }),
           ]);
         }
-        await pressAt(send, point as Point);
+        pointer = await pressAt(send, point as Point, pressOpts);
       };
       const fill: Fill = async (target, value, opts = {}) => {
         knownOptions("fill", opts, FILL_OPTIONS);
-        const { fast, clear = true, ...pollOpts } = opts;
-        await click(target, pollOpts);
+        const { fast, human, clear = true, ...pollOpts } = opts;
+        if (fast && human)
+          throw new Error("fill: fast and human cannot both be set");
+        await click(target, human ? { ...pollOpts, human } : pollOpts);
         if (clear) {
           await press(send, "Meta+a");
           await press(send, "Backspace");
         }
-        if (value) await type(send, value, fast ? { fast } : undefined);
+        if (value)
+          await type(send, value, fast || human ? { fast, human } : undefined);
       };
       const page: PageContext = {
         send,
+        on,
         sessionId: boundSessionId,
         targetId: boundTargetId,
         evaluate,
@@ -1705,7 +1878,12 @@ export async function runProbe<T = unknown>(
           clickRecaptchaCheckbox({ send, evaluate }),
         clickTurnstileCheckbox: () =>
           clickTurnstileCheckbox({ send, evaluate }),
-        holdPressAndHoldButton: () => holdPressAndHoldButton({ send }),
+        holdPressAndHoldButton: () =>
+          holdPressAndHoldButton({
+            send,
+            on: (event, listener) =>
+              on(event as keyof Events, listener as never),
+          }),
       };
       const dispose = () => {
         for (const fn of [...disposers]) fn();
@@ -1762,10 +1940,16 @@ export async function runProbe<T = unknown>(
         );
       }
     };
+    const sleep = async (ms: number) => {
+      if (!Number.isFinite(ms) || ms < 0 || ms > 2147483647)
+        throw new Error("sleep: ms must be a non-negative timer-safe number");
+      await delay(ms);
+    };
     const context: ProbeContext = {
       cdp: client,
       ...main.page,
       withTab,
+      sleep,
     };
     let run: Probe<T>;
     if (typeof snippet === "string") {
@@ -1799,6 +1983,7 @@ export async function runProbe<T = unknown>(
       }
       throw error;
     } finally {
+      closing = true;
       main.dispose();
       if (!personal)
         await client.Target.detachFromTarget({ sessionId }).catch(() => {});

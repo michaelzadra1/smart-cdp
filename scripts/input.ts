@@ -24,8 +24,38 @@ export function unpaintedInPage() {
   );
 }
 
+/**
+ * Curved pointer positions from `from` to `to` (excluding `from`), eased in
+ * and out through a random control point, for bot-sensitive forms.
+ */
+export function mousePath(
+  from: { x: number; y: number },
+  to: { x: number; y: number },
+  random: () => number = Math.random
+): { x: number; y: number }[] {
+  const steps = Math.round(14 + random() * 12);
+  const control = {
+    x: (from.x + to.x) / 2 + (random() * 2 - 1) * 100,
+    y: (from.y + to.y) / 2 + (random() * 2 - 1) * 70,
+  };
+  return Array.from({ length: steps }, (_, i) => {
+    const t = (i + 1) / steps;
+    const e = t < 0.5 ? 2 * t * t : 1 - (-2 * t + 2) ** 2 / 2;
+    const along = (a: number, c: number, b: number) =>
+      (1 - e) ** 2 * a + 2 * (1 - e) * e * c + e * e * b;
+    return {
+      x: along(from.x, control.x, to.x),
+      y: along(from.y, control.y, to.y),
+    };
+  });
+}
+
 /** Moves to the point and presses the left button there, as a person does. */
-export async function pressAt(send: Send, { x, y, unpainted }: Point) {
+export async function pressAt(
+  send: Send,
+  { x, y, unpainted }: Point,
+  options?: { human?: boolean; from?: { x: number; y: number } }
+): Promise<{ x: number; y: number }> {
   const button = { x, y, button: "left", clickCount: 1 } as const;
   // Chrome drops a press on a page that has never painted, and a page hidden
   // before its first frame never paints by itself. Reuse clickPointInPage's
@@ -41,6 +71,28 @@ export async function pressAt(send: Send, { x, y, unpainted }: Point) {
       )?.result.value
     );
   if (needsFrame) await forceFrame(send);
+  if (options?.human) {
+    const from = options.from ?? {
+      x: 200 + Math.random() * 400,
+      y: 150 + Math.random() * 250,
+    };
+    for (const step of mousePath(from, { x, y })) {
+      await send("Input.dispatchMouseEvent", {
+        type: "mouseMoved",
+        x: step.x,
+        y: step.y,
+      });
+      await pause(8, 12);
+    }
+    await pause(60, 100);
+    await send("Input.dispatchMouseEvent", { type: "mousePressed", ...button });
+    await pause(60, 70);
+    await send("Input.dispatchMouseEvent", {
+      type: "mouseReleased",
+      ...button,
+    });
+    return { x, y };
+  }
   // A hidden tab draws no frames, so Chrome holds a mouseMoved there until a
   // press flushes it, or for about 5 seconds: send both before awaiting.
   await Promise.all([
@@ -50,6 +102,7 @@ export async function pressAt(send: Send, { x, y, unpainted }: Point) {
   // A human holds a button: an instant press-release dwell would be a tell.
   await pause(50, 50);
   await send("Input.dispatchMouseEvent", { type: "mouseReleased", ...button });
+  return { x, y };
 }
 
 // In page: the center of the element `find` returns, scrolled into view, if
@@ -71,6 +124,7 @@ export async function clickPointInPage(
       miss: `matched <${tag}${attrs}> with no size (filter out hidden duplicates with r.width > 0)`,
     };
   }
+  let scrolled = false;
   if (
     rect.right <= 0 ||
     rect.bottom <= 0 ||
@@ -79,15 +133,23 @@ export async function clickPointInPage(
   ) {
     element.scrollIntoView({ block: "center", inline: "center" });
     rect = element.getBoundingClientRect();
+    scrolled = true;
   }
-  const x = rect.x + rect.width / 2;
-  const y = rect.y + rect.height / 2;
+  let x = rect.x + rect.width / 2;
+  let y = rect.y + rect.height / 2;
   // Inside a shadow root, the document reports only the shadow host.
   const root = element.getRootNode();
-  const hit = (root instanceof ShadowRoot ? root : document).elementFromPoint(
-    x,
-    y
-  );
+  const hitRoot = root instanceof ShadowRoot ? root : document;
+  let hit = hitRoot.elementFromPoint(x, y);
+  // A target near the viewport edge can sit behind a sticky header or footer
+  // while still inside the viewport; centering it uncovers it immediately.
+  if ((!hit || (hit !== element && !element.contains(hit))) && !scrolled) {
+    element.scrollIntoView({ block: "center", inline: "center" });
+    rect = element.getBoundingClientRect();
+    x = rect.x + rect.width / 2;
+    y = rect.y + rect.height / 2;
+    hit = hitRoot.elementFromPoint(x, y);
+  }
   if (!hit) return { miss: "is outside the viewport" };
   if (hit !== element && !element.contains(hit)) {
     const name = `${hit.tagName.toLowerCase()}${hit.id ? `#${hit.id}` : ""}${
@@ -314,14 +376,17 @@ export async function press(send: Send, key: string) {
 
 /**
  * Types text into the focused element. Default sends one trusted keystroke per
- * character with human-like pacing; `{ fast: true }` inserts text directly via
- * trusted Input.insertText (like pasting), pressing Enter on newlines.
+ * character; `{ fast: true }` inserts text directly via trusted Input.insertText
+ * (like pasting), pressing Enter on newlines; `{ human: true }` slows keystrokes
+ * to a 65–175 ms human cadence for bot-sensitive sign-in or checkout forms.
  */
 export async function type(
   send: Send,
   text: string,
-  options?: { fast?: boolean }
+  options?: { fast?: boolean; human?: boolean }
 ) {
+  if (options?.fast && options?.human)
+    throw new Error("type: fast and human cannot both be set");
   if (options?.fast) {
     const lines = text.split("\n");
     for (let i = 0; i < lines.length; i++) {
@@ -337,6 +402,6 @@ export async function type(
     // sees input events but no keydown.
     if (known) await stroke(send, known);
     else await send("Input.insertText", { text: char });
-    await pause(15, 25);
+    await (options?.human ? pause(65, 110) : pause(15, 25));
   }
 }

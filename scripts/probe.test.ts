@@ -1088,74 +1088,76 @@ test("click, type and press send trusted input, in a hidden tab too", async () =
   });
   try {
     const url = `http://127.0.0.1:${portOf(server)}`;
-    const { clickMs, failures, paints, title, value, events } = await runProbe(
-      parseOptions(["--once"]),
-      async ({
-        cdp,
-        send,
-        targetId,
-        evaluate,
-        waitFor,
-        click,
-        type,
-        press,
-      }) => {
-        // Hide the tab without taking focus (SKILL.md, Boundaries), and
-        // before the page loads: a page hidden before its first paint drops
-        // a press unless click forces a frame.
-        const { windowId } = await cdp.Browser.getWindowForTarget({
+    const { clickMs, nodeWait, failures, paints, title, value, events } =
+      await runProbe(
+        parseOptions(["--once"]),
+        async ({
+          cdp,
+          send,
           targetId,
-        });
-        await cdp.Browser.setWindowBounds({
-          windowId,
-          bounds: { windowState: "minimized" },
-        });
-        await send("Page.navigate", { url });
-        await waitFor(
-          () =>
-            document.readyState === "complete" &&
-            document.visibilityState === "hidden",
-          { intervalMs: 50 }
-        );
-        const paints = await evaluate(
-          () => performance.getEntriesByType("paint").length
-        );
-        // A hidden tab holds a mouseMoved for at least 5 seconds, so a click
-        // that waited on one would take that long, however loaded the machine.
-        const started = Date.now();
-        await click("#year", { timeoutMs: 10000 });
-        const clickMs = Date.now() - started;
-        // The option renders 400ms later and below the fold.
-        await click(
-          (text: string) =>
-            [...document.querySelectorAll("[role=option]")].find(
-              (option) => option.textContent === text
-            ),
-          { args: ["2024"], timeoutMs: 10000 }
-        );
-        await click("#field", { timeoutMs: 10000 });
-        await type("Ab1 .-é");
-        await press("-");
-        await press("Enter");
-        await type("fast", { fast: true });
-        const failures = await Promise.all(
-          [
-            click("#under", { timeoutMs: 300 }),
-            click("#missing", { timeoutMs: 300 }),
-            press("F13"),
-            // @ts-expect-error stdin probes are not type-checked
-            waitFor(() => true, { timeout: 5000 }),
-            waitFor(() => document.body),
-          ].map((done) => done.then(() => "resolved", message))
-        );
-        const page = await evaluate(() => ({
-          title: document.title,
-          value: document.querySelector<HTMLInputElement>("#field")?.value,
-          events: (window as unknown as { events: unknown[][] }).events,
-        }));
-        return { clickMs, failures, paints, ...page };
-      }
-    );
+          evaluate,
+          waitFor,
+          click,
+          type,
+          press,
+        }) => {
+          // Hide the tab without taking focus (SKILL.md, Boundaries), and
+          // before the page loads: a page hidden before its first paint drops
+          // a press unless click forces a frame.
+          const { windowId } = await cdp.Browser.getWindowForTarget({
+            targetId,
+          });
+          await cdp.Browser.setWindowBounds({
+            windowId,
+            bounds: { windowState: "minimized" },
+          });
+          await send("Page.navigate", { url });
+          await waitFor(
+            () =>
+              document.readyState === "complete" &&
+              document.visibilityState === "hidden",
+            { intervalMs: 50 }
+          );
+          const paints = await evaluate(
+            () => performance.getEntriesByType("paint").length
+          );
+          // A hidden tab holds a mouseMoved for at least 5 seconds, so a click
+          // that waited on one would take that long, however loaded the machine.
+          const started = Date.now();
+          await click("#year", { timeoutMs: 10000 });
+          const clickMs = Date.now() - started;
+          // The option renders 400ms later and below the fold.
+          await click(
+            (text: string) =>
+              [...document.querySelectorAll("[role=option]")].find(
+                (option) => option.textContent === text
+              ),
+            { args: ["2024"], timeoutMs: 10000 }
+          );
+          await click("#field", { timeoutMs: 10000 });
+          await type("Ab1 .-é");
+          await press("-");
+          await press("Enter");
+          await type("fast", { fast: true });
+          const nodeWait = await waitFor(() => document.body);
+          const failures = await Promise.all(
+            [
+              click("#under", { timeoutMs: 300 }),
+              click("#missing", { timeoutMs: 300 }),
+              press("F13"),
+              // @ts-expect-error stdin probes are not type-checked
+              waitFor(() => true, { timeout: 5000 }),
+              evaluate(() => document.body),
+            ].map((done) => done.then(() => "resolved", message))
+          );
+          const page = await evaluate(() => ({
+            title: document.title,
+            value: document.querySelector<HTMLInputElement>("#field")?.value,
+            events: (window as unknown as { events: unknown[][] }).events,
+          }));
+          return { clickMs, nodeWait, failures, paints, ...page };
+        }
+      );
     expect(paints).toBe(0);
     expect(clickMs).toBeLessThan(4000);
     expect(title).toBe("picked 2024");
@@ -1197,6 +1199,7 @@ test("click, type and press send trusted input, in a hidden tab too", async () =
     expect(failures[3]).toBe(
       "waitFor: unknown option timeout; it takes args, timeoutMs, intervalMs"
     );
+    expect(nodeWait).toBe(true);
     expect(failures[4]).toMatch(/^The page function returned a DOM element/);
   } finally {
     await close(server);
@@ -1871,5 +1874,204 @@ test("snapshot and timeout previews strip script/style/noscript, scroll() works 
     if (await exists(sessionStatePath(sid)))
       await cli("", ["--end-session", sid]);
     await close(server);
+  }
+}, 30000);
+
+test("session-grounded fixes: SVG styles, inline text spacing, sticky-footer click, main controls hint, redirect/CORS waitForResponse, on(), and human input", async () => {
+  const corsServer = await serve((_req, res) => {
+    // 403 with no Access-Control-Allow-Origin triggers CORS failure without responseReceived.
+    res.writeHead(403, { "Content-Type": "text/plain" });
+    res.end("blocked");
+  });
+  const corsUrl = `http://127.0.0.1:${portOf(corsServer)}/accounts.login`;
+  const server = await serve((req, res) => {
+    if (req.url === "/submit-redirect") {
+      res.writeHead(302, { Location: "/done" });
+      res.end();
+      return;
+    }
+    if (req.url === "/done") {
+      res.setHeader("Content-Type", "text/html");
+      res.end(
+        "<!doctype html><title>Done</title><body><p>Submitted</p></body>"
+      );
+      return;
+    }
+    res.setHeader("Content-Type", "text/html");
+    res.end(`<!doctype html>
+      <style>
+        body { margin: 0; }
+        header { height: 40px; }
+        #sticky-footer { position: fixed; bottom: 0; left: 0; right: 0; height: 90px; background: rgba(0,0,0,0.5); z-index: 10; }
+      </style>
+      <title>Session Fixes</title>
+      <body>
+        <header>
+          <a href="#nav1">Top Nav 1</a>
+          <a href="#nav2">Top Nav 2</a>
+        </header>
+        <svg viewBox="0 0 10 10"><style>.st1{fill:#2e2a25}</style><rect width="10" height="10"/></svg>
+        <main>
+          <p><span>Dec 13, 2026</span><span>, 4:30 PM</span></p>
+          <p><a href="#g">100% Buyer Guarantee</a>. <span>$</span><span>97</span> <span>Hello</span> <span>world</span></p>
+          <input id="login" type="text" placeholder="Username" />
+          <button id="human-btn" onclick="window.__humanClicked = true">Sign in</button>
+          <form id="redir-form" method="POST" action="/submit-redirect">
+            <button id="redir-btn" type="submit">Send</button>
+          </form>
+          <div style="height: 2000px"></div>
+          <button id="sticky-target" onclick="window.__stickyClicked = true">Sticky Submit</button>
+          <div style="height: 600px"></div>
+        </main>
+        <div id="sticky-footer">Footer bar</div>
+        <script>
+          window.__moves = 0;
+          addEventListener("mousemove", () => { window.__moves++; });
+          window.__corsFail = () => fetch(${JSON.stringify(corsUrl)}, { method: "POST" }).catch(() => {});
+        </script>
+      </body>`);
+  });
+  try {
+    const url = `http://127.0.0.1:${portOf(server)}/`;
+    const result = await runProbe(
+      parseOptions(["--once"]),
+      async ({
+        goto,
+        snapshot,
+        waitFor,
+        waitForResponse,
+        click,
+        fill,
+        on,
+        sleep,
+        evaluate,
+      }) => {
+        const tSleep = Date.now();
+        await sleep(35);
+        const sleepMs = Date.now() - tSleep;
+        const badSleep = await sleep(-1).catch(message);
+        const seenUrls: string[] = [];
+        const off = on("Network.responseReceived", ({ response }) => {
+          seenUrls.push(response.url);
+        });
+        await goto(url, { wait: "dom" });
+        const snap = await snapshot();
+        const previewErr = await waitFor(() => false, {
+          timeoutMs: 200,
+        }).catch(message);
+
+        // Missing click hint reports <main> controls, not header nav links.
+        const missingErr = await click("#does-not-exist", {
+          timeoutMs: 250,
+        }).catch(message);
+
+        // Position sticky-target right behind the fixed footer inside the viewport;
+        // click() should re-center it and land on the first try.
+        await evaluate(() => {
+          const btn = document.getElementById("sticky-target");
+          if (!btn) return;
+          const top =
+            btn.getBoundingClientRect().top +
+            window.scrollY -
+            (innerHeight - 35);
+          window.scrollTo({ top, behavior: "instant" });
+        });
+        await click("#sticky-target", { timeoutMs: 2000 });
+        const stickyClicked = await evaluate(() =>
+          Boolean(Reflect.get(window, "__stickyClicked"))
+        );
+
+        // Human-paced fill + click dispatches a multi-step curved pointer path.
+        await fill("#login", "ab", { human: true });
+        await click("#human-btn", { human: true });
+        const human = await evaluate(() => ({
+          val: (document.getElementById("login") as HTMLInputElement).value,
+          clicked: Boolean(Reflect.get(window, "__humanClicked")),
+          moves: Number(Reflect.get(window, "__moves")),
+        }));
+        const badCombo = await fill("#login", "x", {
+          fast: true,
+          human: true,
+        }).catch(message);
+
+        // CORS-blocked 403 rejects waitForResponse immediately with HTTP 403.
+        const tCors = Date.now();
+        const corsWait = waitForResponse(/accounts\.login/, {
+          timeoutMs: 10000,
+        }).catch(message);
+        await evaluate(() =>
+          (Reflect.get(window, "__corsFail") as () => Promise<void>)()
+        );
+        const corsErr = await corsWait;
+        const corsMs = Date.now() - tCors;
+
+        // 302 form submission resolves waitForResponse immediately.
+        const tRedir = Date.now();
+        const redirWait = waitForResponse(/submit-redirect/, {
+          timeoutMs: 10000,
+        });
+        await click("#redir-btn");
+        const redir = await redirWait;
+        const redirMs = Date.now() - tRedir;
+        off();
+
+        return {
+          snap,
+          previewErr,
+          missingErr,
+          stickyClicked,
+          human,
+          badCombo,
+          corsErr,
+          corsMs,
+          redir,
+          redirMs,
+          seenUrls,
+          sleepMs,
+          badSleep,
+        };
+      }
+    );
+
+    // SVG <style> stripped from both snapshot and waitFor preview.
+    expect(result.snap.text).not.toContain(".st1");
+    expect(result.previewErr).not.toContain(".st1");
+    // Inline spans and punctuation keep exact spacing without phantom spaces.
+    expect(result.snap.text).toContain("Dec 13, 2026, 4:30 PM");
+    expect(result.snap.text).toContain("100% Buyer Guarantee. $97 Hello world");
+    // Missing-click hint prefers <main> controls over <header> links.
+    expect(result.missingErr).toContain("#login");
+    expect(result.missingErr).not.toContain("Top Nav 1");
+    // Sticky-footer covered button was auto-centered and clicked.
+    expect(result.stickyClicked).toBe(true);
+    // Human-paced input moved along a multi-step path and typed cleanly.
+    expect(result.human.val).toBe("ab");
+    expect(result.human.clicked).toBe(true);
+    expect(result.human.moves).toBeGreaterThanOrEqual(14);
+    expect(result.badCombo).toMatch(/fast and human cannot both be set/);
+    // CORS-blocked 403 failed fast with HTTP 403 instead of timing out.
+    expect(result.corsErr).toMatch(/HTTP 403/);
+    expect(result.corsMs).toBeLessThan(3000);
+    // 302 redirect resolved immediately with status 302.
+    expect(result.redir.status).toBe(302);
+    expect(result.redirMs).toBeLessThan(3000);
+    // on() received page-scoped events; sleep() pauses and rejects invalid ms.
+    expect(result.seenUrls.some((u) => u === url)).toBe(true);
+    expect(result.sleepMs).toBeGreaterThanOrEqual(25);
+    expect(result.badSleep).toMatch(/non-negative timer-safe number/);
+
+    // An abandoned waitForResponse when click fails produces no unhandled-rejection noise.
+    const abandoned = await cli(
+      `await goto(${JSON.stringify(url)}, { wait: "dom" });
+       const pending = waitForResponse(/never-happens/, { timeoutMs: 10000 });
+       await click("#does-not-exist", { timeoutMs: 200 });
+       return await pending;`,
+      ["--once"]
+    );
+    expect(abandoned.status).toBe(1);
+    expect(abandoned.stderr).not.toContain("Unhandled rejection");
+  } finally {
+    await close(server);
+    await close(corsServer);
   }
 }, 30000);

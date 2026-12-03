@@ -88,8 +88,10 @@ for remote objects; release retained handles after use.
 
 For a single API response, use the built-in `waitForResponse(match, { timeoutMs,
 body })` — start it before the navigation or click that triggers the request so
-there is no race. It waits for `Network.loadingFinished`, decodes base64
-automatically and parses JSON when valid:
+there is no race. It captures 3xx redirects immediately, waits for
+`Network.loadingFinished` on normal responses, decodes base64 and parses JSON
+when valid, and rejects immediately with HTTP status when a matching request
+fails at the CORS or network layer:
 
 ```js
 const pending = waitForResponse("/api/search");
@@ -98,24 +100,22 @@ const { status, json } = await pending;
 ```
 
 For multiple responses or custom filtering, `Network` is already enabled on
-every probe — correlate `Network.responseReceived` and `Network.loadingFinished`
-by `requestId`, scoped to the bound session:
+every probe — use `on(event, fn)` (scoped to the bound page and auto-removed on
+exit) to correlate `Network.responseReceived` and `Network.loadingFinished` by
+`requestId`:
 
 ```js
-await send("Network.enable");
 const responses = new Map();
 const completed = new Set();
-const onResponse = ({ requestId, response }) => {
+const offResp = on("Network.responseReceived", ({ requestId, response }) => {
   if (response.url.includes("/api/")) responses.set(requestId, response);
-};
-const onFinished = ({ requestId }) => completed.add(requestId);
-cdp.on(`Network.responseReceived.${sessionId}`, onResponse);
-cdp.on(`Network.loadingFinished.${sessionId}`, onFinished);
+});
+const offFin = on("Network.loadingFinished", ({ requestId }) => completed.add(requestId));
 // Navigate and wait for the specific application response here.
 // For each matching completed request:
 // const body = await send("Network.getResponseBody", { requestId });
 // Decode body.body with Buffer.from(body.body, "base64") if body.base64Encoded.
-// Remove both listeners in finally when continuing with other work.
+// Call offResp() / offFin() in finally when continuing with other work.
 ```
 
 `responseReceived` does not prove the body is complete. Check

@@ -28,6 +28,8 @@ export type Chrome = {
   running: () => boolean;
   /** Downloads still running, by guid, which stopChrome cancels before closing. */
   downloads: Set<string>;
+  /** Called, then cleared, each time the last running download ends. */
+  downloadsDrained?: Set<() => void>;
 };
 
 /**
@@ -47,8 +49,25 @@ export function trackDownload(
   chrome: Chrome,
   { guid, state }: { guid: string; state?: string }
 ) {
-  if (state === undefined || state === "inProgress") chrome.downloads.add(guid);
-  else chrome.downloads.delete(guid);
+  if (state === undefined || state === "inProgress") {
+    chrome.downloads.add(guid);
+    return;
+  }
+  chrome.downloads.delete(guid);
+  if (chrome.downloads.size === 0 && chrome.downloadsDrained?.size) {
+    const waiters = [...chrome.downloadsDrained];
+    chrome.downloadsDrained.clear();
+    for (const done of waiters) done();
+  }
+}
+
+/** Resolves once no download is running, by Browser.downloadProgress events. */
+function downloadsDrained(chrome: Chrome): Promise<void> {
+  if (chrome.downloads.size === 0) return Promise.resolve();
+  const { promise, resolve } = Promise.withResolvers<void>();
+  chrome.downloadsDrained ??= new Set();
+  chrome.downloadsDrained.add(resolve);
+  return promise;
 }
 
 export async function chromeBinary(): Promise<string> {
@@ -193,12 +212,15 @@ export async function launchChrome({
   keepClient,
   keepSocket,
   log,
+  signal,
 }: {
   headless?: boolean;
   profile?: string;
   keepClient?: boolean;
   keepSocket?: boolean;
   log?: (line: string) => void;
+  /** Aborting stops a launch still in progress, and the Chrome it spawned. */
+  signal?: AbortSignal;
 }): Promise<Chrome> {
   const makeProfile = async () => {
     if (!keptProfile) return mkdtemp(join(tmpdir(), "smart-cdp-"));
@@ -222,6 +244,7 @@ export async function launchChrome({
       "--no-startup-window",
     ],
     log,
+    signal,
   });
 }
 
@@ -305,6 +328,7 @@ export async function launchBrowser({
   args = [],
   log,
   onSpawn,
+  signal,
 }: {
   /** What log lines and errors call it: "Chrome", or the app's name. */
   name: string;
@@ -319,6 +343,12 @@ export async function launchBrowser({
   args?: string[];
   log?: (line: string) => void;
   onSpawn?: (pid: number) => void;
+  /**
+   * Aborting stops the launch and the browser it spawned. A caller that stops
+   * before the endpoint is ready (a probe timing out under load) would
+   * otherwise orphan a browser it never received.
+   */
+  signal?: AbortSignal;
 }): Promise<Chrome> {
   const port = await reserveLoopbackPort();
   const child = spawn(
@@ -358,6 +388,7 @@ export async function launchBrowser({
   log?.(`Owned ${name} pid=${child.pid} profile=${profile}`);
   try {
     while (!chrome.endpoint) {
+      if (signal?.aborted) throw new Error(`${name} launch cancelled`);
       if (spawnError) throw spawnError;
       if (!chrome.running())
         throw new Error(
@@ -366,7 +397,7 @@ export async function launchBrowser({
       try {
         chrome.endpoint = await browserEndpoint(port);
       } catch {
-        await delay(20);
+        await delay(20, undefined, { signal }).catch(() => {});
       }
     }
     // The reserved port was briefly free: prove the endpoint is our child,
@@ -413,11 +444,15 @@ export async function stopChrome(
   }
 ): Promise<void> {
   if (chrome.running() && browser) {
+    // Chrome cancels asynchronously: closing before each download reports
+    // "canceled" still meets the prompt. Wait for those events first.
+    const drained = downloadsDrained(chrome);
     await Promise.all(
       [...chrome.downloads].map((guid) =>
         browser.cancelDownload(guid).catch(() => {})
       )
     );
+    await Promise.race([drained, delay(2000, undefined, { ref: false })]);
     await Promise.race([
       browser.close().catch(() => {}),
       delay(3000, undefined, { ref: false }),

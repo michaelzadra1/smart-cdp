@@ -20,18 +20,19 @@ metadata:
 
 # Smart CDP
 
-Run `scripts/probe.ts` by its path in **this skill folder** (`$SMART_CDP_SKILL`)
-without changing directory, keeping the user's repo as cwd. Requires macOS, Bun
-and Chrome (or Chromium) in `/Applications` (`CHROME_BIN` overrides). No install
-is needed; `bun install --cwd "$SMART_CDP_SKILL" --production --ignore-scripts`
-adds only pinned protocol types for `--file` type-checking. Because the probe
-connects over loopback, run it with network or escalated permission in sandboxes
-that block loopback (Codex's default).
+Run `<skill-dir>/scripts/probe.ts` directly using this skill's base directory
+path — no shell variable export or `cd` needed, keeping the user's repo as cwd.
+Requires macOS, Bun and Chrome (or Chromium) in `/Applications` (`CHROME_BIN`
+overrides). No install is needed;
+`bun install --cwd "<skill-dir>" --production --ignore-scripts` adds only pinned
+protocol types for `--file` type-checking. Because the probe connects over
+loopback, run it with network or escalated permission in sandboxes that block
+loopback (Codex's default).
 
 ## Running a probe
 
 ```bash
-bun "$SMART_CDP_SKILL/scripts/probe.ts" <<'JS'
+bun /path/to/smart-cdp/scripts/probe.ts <<'JS'
 const page = await goto("https://example.com/search?q=shoes", { wait: "dom" });
 const found = await waitFor(() => {
   const text = document.body?.innerText ?? "";
@@ -54,13 +55,14 @@ diagnostics go to stderr. Default deadline is 120 s (`--timeout-ms`).
 | `snapshot({ selector, maxText, maxElements })` | Returns `{ url, title, text, elements }` with clean visible text (3,000 chars; skips `<script>`/`<style>`/`<noscript>`/hidden nodes) and visible interactive controls with verified CSS selectors ready for `click()` (60 max) |
 | `scroll(y \| "bottom" \| "top" \| { x, y, to, selector })` | Scrolls immediately (`behavior: "instant"`) and returns `{ x, y, width, height, atBottom }`; safe in hidden/background tabs (`withTab`, `--background`) where `mouseWheel` and implicit-return `window.scrollBy()` hang |
 | `evaluate(fn, ...args)` | Runs a self-contained page function with JSON args and returns its JSON value (returning a DOM element throws) |
-| `waitFor(fn, { args, timeoutMs, intervalMs })` | Event-driven on DOM mutations and page events (plus host fallback); returns the first truthy value, survives redirects/reloads, throws after `timeoutMs` (15 s) with a page preview |
-| `waitForResponse(match, { timeoutMs, body })` | Event-driven capture of the next response whose URL matches a string, `RegExp` or predicate `(info) => boolean`; waits for `loadingFinished` and returns `{ url, status, headers, mimeType, body, json }` (15 s default). Start it before the action that triggers the request |
+| `waitFor(fn, { args, timeoutMs, intervalMs })` | Event-driven on DOM mutations and page events (plus host fallback); returns the first truthy value (`true` if `fn` returns a DOM node), survives redirects/reloads, throws after `timeoutMs` (15 s) with a page preview |
+| `waitForResponse(match, { timeoutMs, body })` | Event-driven capture of the next response (including 3xx redirects) whose URL matches a string, `RegExp` or predicate `(info) => boolean`; waits for `loadingFinished` and returns `{ url, status, headers, mimeType, body, json }` (15 s default), or rejects immediately with HTTP status on CORS/network failure. Start it before the action that triggers the request |
 | `settle({ quietMs, timeoutMs, maxInFlight })` | Event-driven wait for parsed DOM and at most `maxInFlight` (0) non-streaming requests open for `quietMs` (300 ms); `false` after `timeoutMs` (5 s) |
-| `withTab(async (tab) => ...)` | Opens a background tab in the same Chrome with the full page helper set (`goto`, `waitFor`, `waitForResponse`, `snapshot`, `evaluate`, `click`, `fill`, ...) and closes it in `finally`; ideal for reading 3–8 URLs in parallel (`Promise.all`). Unavailable in `--personal` |
+| `withTab(async (tab) => ...)` | Opens a background tab in the same Chrome with the full page helper set (`goto`, `waitFor`, `waitForResponse`, `snapshot`, `evaluate`, `on`, `click`, `fill`, ...) and closes it in `finally`; ideal for reading 3–8 URLs across distinct origins in parallel (catch errors per tab so one failure does not drop the rest). Unavailable in `--personal` |
+| `sleep(ms)` | Pauses for `ms` milliseconds; use only for deliberate pacing or scroll dwell inside loops, never instead of `waitFor`, `waitForResponse` or `settle` |
 | `click`, `fill`, `type`, `press` | Trusted CDP input; see [Acting on a page](#acting-on-a-page) |
 | `screenshot(path, { fullPage })` | Captures `.png`, `.jpg` or `.webp` (creating parent dirs) and returns its absolute path |
-| `send(method, params)` | Sends any CDP command to the bound page |
+| `send(method, params)`, `on(event, fn)` | Sends any CDP command to the bound page, or subscribes to a page-scoped CDP event (returns unsubscribe, auto-cleans on exit; `Network` and `Page` are already enabled) |
 | `cdp`, `sessionId`, `targetId` | Browser-level CDP client and page IDs for events, targets and popups ([PROTOCOL.md](references/PROTOCOL.md)) |
 | `clickRecaptchaCheckbox`, `clickTurnstileCheckbox`, `holdPressAndHoldButton` | Handles visible challenges ([CAPTCHA.md](references/CAPTCHA.md)) |
 
@@ -85,19 +87,26 @@ probes ([LIFECYCLE.md](references/LIFECYCLE.md#signing-in)).
   skill is invoked, browse and search directly in Chrome — it runs from the
   user's real IP and locale and renders full JavaScript, whereas host web
   search/fetch misses dynamic content, live availability, and regional/local
-  listings. Fall back to native search only if a search engine blocks the
-  browser and you need seed URLs to open here.
+  listings. If one search engine serves a bot check in a fresh browser, switch
+  to another search engine or run searches sequentially; fall back to native
+  search only if browser searches stay blocked and you need seed URLs to open
+  here.
 - **Do not stack waits.** `goto(url)` already settles; never follow `goto(url)`
   with `settle()`. When `waitFor(...)` follows `goto`, pass `{ wait: "dom" }` so
   `waitFor` starts immediately instead of waiting for network quiet first.
 - **Wait on events and state, not fixed sleeps.** After an action, use `waitFor`
   for the target state, `waitForResponse` for the API response it triggers, or
-  `settle()` when you cannot name either. Keep fixed sleeps only inside a loop
-  whose body is the work (scroll dwell, request pacing).
-- **Read multiple URLs in parallel with `withTab`.** Rather than looping `goto`
-  sequentially on one tab, fan out a handful of URLs in parallel inside one
-  probe with `Promise.all(urls.map((u) => withTab(async (tab) => ...)))` (cap
-  concurrency for rate-limited sites).
+  `settle()` when you cannot name either. Keep fixed sleeps (`await sleep(ms)`)
+  only inside a loop whose body is the work (scroll dwell, pacing requests to a
+  rate-limited origin).
+- **Parallelize across origins, serialize sensitive ones, and isolate tab
+  errors.** Fan out URLs across distinct origins in parallel inside one probe
+  with `Promise.all(urls.map((u) => withTab(async (tab) => ...).catch((e) => ({ url: u, error: e.message }))))`
+  so one timeout or block does not discard the other tabs' results. Against the
+  same origin — especially search engines or bot-sensitive sites in a fresh
+  browser — parallel tabs often trigger concurrent-burst blocks ("unusual
+  traffic", 403/Access Denied); read those sequentially with short `sleep()`
+  pauses instead.
 - **Inspect once with `snapshot()`, then batch the step.** On an unfamiliar
   page, call `goto(url)` + `return await snapshot()` to get compact text and
   exact `click()` selectors instead of writing ad-hoc DOM queries or guessing
@@ -121,15 +130,16 @@ await press("Enter"); // named key, US char ("-"), or chord ("Meta+a", "Shift+Ta
 
 `click` checks immediately (picking the first visible match for a CSS selector),
 then waits event-driven up to `timeoutMs` (10 s) until the target is visible,
-steady and uncovered, scrolls it into view and presses its center. On timeout it
-reports missing (with visible controls), zero-size or the covering element.
-`fill(target, text, { fast, clear })` clicks, clears existing text unless
-`clear: false`, and types; use `{ fast: true }` on `fill` or `type` for long
-non-sensitive queries/filters and keep default keystrokes on sign-in or
-bot-sensitive forms. Use `scroll()` for scrolling (especially in `withTab` or
-`--background` tabs: Chrome hangs `mouseWheel` and smooth-scroll Promises in
-hidden tabs). For hover or drag, send `Input.*`
-([PROTOCOL.md](references/PROTOCOL.md#screenshots-and-input)).
+steady and uncovered, scrolls it into view (re-centering if behind a sticky bar)
+and presses its center. On timeout it reports missing (with visible controls),
+zero-size or the covering element. `fill(target, text, { fast, human, clear })`
+clicks, clears existing text unless `clear: false`, and types; use `{ fast: true }`
+on `fill` or `type` for long non-sensitive queries/filters, and `{ human: true }`
+on `click`, `fill` or `type` for bot-manager-guarded sign-in or checkout forms
+(curved pointer paths and 65–175 ms keystroke pacing). Use `scroll()` for
+scrolling (especially in `withTab` or `--background` tabs: Chrome hangs
+`mouseWheel` and smooth-scroll Promises in hidden tabs). For hover or drag, send
+`Input.*` ([PROTOCOL.md](references/PROTOCOL.md#screenshots-and-input)).
 
 Do not trigger actions from page JavaScript (`el.click()`, `focus()`,
 `select()`, `dispatchEvent`, assigning `value`): those set `isTrusted: false`
