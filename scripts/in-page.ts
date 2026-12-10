@@ -155,9 +155,29 @@ export function snapshotInPage(
   maxText: number,
   maxElements: number
 ): PageSnapshot {
-  const root = rootSelector
-    ? document.querySelector(rootSelector)
-    : document.body;
+  const isVisible = (el: Element) => {
+    const rect = el.getBoundingClientRect();
+    if (!rect.width || !rect.height) return false;
+    const style = getComputedStyle(el);
+    return (
+      style.display !== "none" &&
+      style.visibility !== "hidden" &&
+      style.opacity !== "0"
+    );
+  };
+
+  let root: Element | null = document.body;
+  if (rootSelector) {
+    const matches = document.querySelectorAll(rootSelector);
+    root = null;
+    for (const el of matches) {
+      if (isVisible(el)) {
+        root = el;
+        break;
+      }
+    }
+    root ??= matches[0] ?? null;
+  }
 
   const skipTags = new Set(["SCRIPT", "STYLE", "NOSCRIPT", "TEMPLATE", "SVG"]);
   const blockTags = new Set([
@@ -357,17 +377,6 @@ export function snapshotInPage(
     return parts.join(" > ") || tag;
   };
 
-  const isVisible = (el: Element) => {
-    const rect = el.getBoundingClientRect();
-    if (!rect.width || !rect.height) return false;
-    const style = getComputedStyle(el);
-    return (
-      style.display !== "none" &&
-      style.visibility !== "hidden" &&
-      style.opacity !== "0"
-    );
-  };
-
   const interactiveQuery = [
     "a[href]",
     "button",
@@ -388,8 +397,8 @@ export function snapshotInPage(
     "label[for]",
   ].join(",");
 
-  const scope = root ?? document;
-  const candidates = scope.querySelectorAll(interactiveQuery);
+  const scope = rootSelector ? root : (root ?? document);
+  const candidates = scope ? scope.querySelectorAll(interactiveQuery) : [];
   const elements: SnapshotElement[] = [];
   let extraElements = 0;
 

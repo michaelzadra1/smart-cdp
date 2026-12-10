@@ -118,6 +118,41 @@ workspace. `document.title` ends with `<workspace> - Slack`. The
 `channelSections` order is persisted, but which channel sits in which section
 is not: it loads live.
 
+### Reading Slack messages, threads and search (read-only API)
+
+Channel history, thread replies and message search are not persisted in
+`reduxPersistence`. To read them without mutating Slack state, wait for
+`localStorage.localConfig_v2`, read the workspace's `xoxc-` token from
+`localConfig_v2`, and call **same-origin relative `/api/...`** endpoints inside
+`evaluate()`. Slack's desktop webview runs on `https://app.slack.com`, so
+absolute `https://<workspace>.slack.com/api/...` or `https://slack.com/api/...`
+fetches fail CORS (`TypeError: Failed to fetch`), whereas relative `"/api/..."`
+uses the app's session cookies cleanly:
+
+```js
+await waitFor(
+  () => location.pathname.startsWith("/client/") && localStorage.localConfig_v2,
+  { timeoutMs: 60000 }
+);
+return await evaluate(async (channelId) => {
+  const teams = Object.values(JSON.parse(localStorage.localConfig_v2).teams);
+  const token = teams[0]?.token;
+  const call = async (method, params = {}) => {
+    const form = new FormData();
+    form.append("token", token);
+    for (const [k, v] of Object.entries(params)) form.append(k, String(v));
+    const res = await fetch(`/api/${method}`, { method: "POST", body: form });
+    return res.json();
+  };
+  return await call("conversations.history", { channel: channelId, limit: 20 });
+}, "C0123456789");
+```
+
+Keep these calls strictly read-only (`conversations.history`,
+`conversations.replies`, `conversations.list`, `search.messages`, `users.info`,
+`files.info`). Never call write endpoints (`chat.postMessage`, `reactions.add`,
+etc.) from an `--app` probe.
+
 ## Limits
 
 - macOS only, and only apps built on Electron. An app that keeps its

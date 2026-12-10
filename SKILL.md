@@ -66,10 +66,12 @@ diagnostics go to stderr. Default deadline is 120 s (`--timeout-ms`).
 | `cdp`, `sessionId`, `targetId` | Browser-level CDP client and page IDs for events, targets and popups ([PROTOCOL.md](references/PROTOCOL.md)) |
 | `clickRecaptchaCheckbox`, `clickTurnstileCheckbox`, `holdPressAndHoldButton` | Handles visible challenges ([CAPTCHA.md](references/CAPTCHA.md)) |
 
-Page functions see only their JSON arguments, never probe variables or other
-functions. A lost browser ends the probe immediately (exit 1). Unhandled
-rejections in probe code log to stderr and continue; shutdown lists any
-unanswered CDP commands. "Leave site?" (`beforeunload`) dialogs are accepted
+Top-level probe code runs in Bun (not the browser page), so `document`,
+`window` and `location` exist only inside `evaluate()` and `waitFor()` page
+functions; page functions see only their JSON arguments, never probe variables
+or other functions. A lost browser ends the probe immediately (exit 1).
+Unhandled rejections in probe code log to stderr and continue; shutdown lists
+any unanswered CDP commands. "Leave site?" (`beforeunload`) dialogs are accepted
 automatically; handle other dialogs yourself
 ([PROTOCOL.md](references/PROTOCOL.md#dialogs)).
 
@@ -157,10 +159,11 @@ a time per session; idle sessions close after 30 minutes (`--idle-ms`, `0` keeps
 open).
 
 End sessions when done (unless the user asked to keep the window open): add
-**`--release`** to your final probe to close the browser in the same turn once
-it succeeds (keeps it on failure), or run `--end-session <id>` **with no other
-flags** (no `--personal`, `--session` or `--app`). Use `--once` for a single
-cold-start read that closes immediately.
+**`--release`** to your final probe (or on a single probe without `--session`)
+to close the browser in the same turn once it succeeds (keeps it on failure), or
+run `--end-session <id>` **with no other flags** (no `--personal`, `--session`
+or `--app`). Use **`--once`** for a single-probe run that always closes on exit
+(works with isolated Chrome, `--personal` and `--app`).
 
 Each probe gets fresh CDP sessions, so enabled domains and `Fetch.enable` reset
 between probes. Details: [LIFECYCLE.md](references/LIFECYCLE.md#claimed-browsers).
@@ -176,8 +179,10 @@ own Chrome or signed-in profile:
 - Add `--background` on the claiming probe to tuck the tab behind the user's
   active tab.
 - Pass `--personal` (without `--personal-profile`) on later probes in that
-  session; add `--release` on the last probe (or run `--end-session <id>` alone)
-  to close only that tab.
+  session; add `--release` on the last probe (or `--once` for a single read, or
+  `--end-session <id>` alone) to close only that tab. Because the extension
+  reattaches between probes, keep opening a menu/popover and clicking an item
+  inside it in one probe.
 - `cdp` reaches only that tab (no `Browser` or `Target` domain, no `data:` URLs).
   Passkey prompts are suppressed automatically via an empty virtual authenticator.
 
@@ -189,9 +194,10 @@ to an existing debugging port.
 
 Use only when the user explicitly asks to read a macOS Electron desktop app
 (Slack, Discord, VS Code, Notion, Figma); never as a substitute for a web app.
-Claim and continue with `--app "<App Name>"`. It launches a hidden copy on a
-copied profile so the user's app stays untouched; `--release` or `--end-session`
-quits the copy and deletes the copy profile.
+Claim and continue with `--app "<App Name>"` (or add `--once` for a single
+read). It launches a hidden copy on a copied profile so the user's app stays
+untouched; `--once`, `--release` or `--end-session` quits the copy and deletes
+the copy profile.
 
 **Read-only.** The host refuses input (`click`, `type`, `press`), navigation
 (`goto`), reloads, request interception, dialog answers and window actions. Probe

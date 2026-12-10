@@ -278,11 +278,12 @@ const usage = `Usage: bun <skill>/scripts/probe.ts [options] < probe.js
   --session <id>         Continue in the browser claimed under this ID (or claim
                          one with a name you choose); its tab keeps its page
   --end-session <id>     Release that browser: close its Chrome and temp profile
-  --release              With --session: release the browser once this probe
-                         succeeds; a failed probe keeps it
+  --release              Release the browser once this probe succeeds (claims a
+                         new session if --session is omitted); keeps it on error
   --idle-ms <ms>         Release a newly claimed browser after this long with no
                          probe (default 1800000; 0 keeps it until --end-session)
-  --once                 Launch a cold browser for this probe only and close it
+  --once                 Run one probe and always close/release when it exits
+                         (works with isolated Chrome, --personal, and --app)
   --headless             Headless instead of the visible default; bot-protected
                          sites usually block it, so use it for local fixtures only
   --profile <dir>        Launch on this persistent profile (kept; e.g. signed in)
@@ -358,29 +359,62 @@ Returns JSON on stdout. Lifecycle diagnostics go to stderr.
 type ProbeOptions = ReturnType<typeof parseOptions>;
 
 export function parseOptions(args: string[]) {
-  const { values } = parseArgs({
-    args,
-    options: {
-      file: { type: "string" },
-      headless: { type: "boolean" },
-      profile: { type: "string" },
-      session: { type: "string" },
-      "idle-ms": { type: "string" },
-      "end-session": { type: "string" },
-      release: { type: "boolean" },
-      once: { type: "boolean" },
-      personal: { type: "boolean" },
-      "personal-profile": { type: "string" },
-      background: { type: "boolean" },
-      app: { type: "string" },
-      "timeout-ms": { type: "string", default: "120000" },
-      "ws-url": { type: "string" },
-      port: { type: "string" },
-      "active-port-file": { type: "string" },
-      target: { type: "string" },
-      help: { type: "boolean" },
-    },
-  });
+  let values: {
+    file?: string;
+    headless?: boolean;
+    profile?: string;
+    session?: string;
+    "idle-ms"?: string;
+    "end-session"?: string;
+    release?: boolean;
+    once?: boolean;
+    personal?: boolean;
+    "personal-profile"?: string;
+    background?: boolean;
+    app?: string;
+    "timeout-ms": string;
+    "ws-url"?: string;
+    port?: string;
+    "active-port-file"?: string;
+    target?: string;
+    help?: boolean;
+  };
+  try {
+    ({ values } = parseArgs({
+      args,
+      options: {
+        file: { type: "string" },
+        headless: { type: "boolean" },
+        profile: { type: "string" },
+        session: { type: "string" },
+        "idle-ms": { type: "string" },
+        "end-session": { type: "string" },
+        release: { type: "boolean" },
+        once: { type: "boolean" },
+        personal: { type: "boolean" },
+        "personal-profile": { type: "string" },
+        background: { type: "boolean" },
+        app: { type: "string" },
+        "timeout-ms": { type: "string", default: "120000" },
+        "ws-url": { type: "string" },
+        port: { type: "string" },
+        "active-port-file": { type: "string" },
+        target: { type: "string" },
+        help: { type: "boolean" },
+      },
+    }));
+  } catch (error) {
+    const err = error as NodeJS.ErrnoException;
+    if (
+      err.code === "ERR_PARSE_ARGS_UNKNOWN_OPTION" ||
+      err.code === "ERR_PARSE_ARGS_UNEXPECTED_POSITIONAL"
+    ) {
+      throw new Error(
+        `${err.message} (probe.ts reads an async JS body from stdin or --file; run with --help for options)`
+      );
+    }
+    throw error;
+  }
   const timeout = Number(values["timeout-ms"]);
   if (!Number.isSafeInteger(timeout) || timeout <= 0 || timeout > 2147483647) {
     throw new Error("--timeout-ms must be a positive timer-safe integer");
@@ -403,17 +437,20 @@ export function parseOptions(args: string[]) {
   ].filter((v) => v !== undefined);
   const keeps = values.session !== undefined || values["idle-ms"] !== undefined;
   if (values.session !== undefined) validSessionName(values.session);
-  if (values.release && values.session === undefined)
+  if (values.once && values.release)
     throw new Error(
-      "--release ends a --session browser; for one probe in its own browser use --once"
+      "--once already closes its browser; do not combine with --release"
     );
   if (keeps && values.once)
     throw new Error(
       "--once closes its browser, so it takes no --session or --idle-ms"
     );
-  if ((keeps || values.once) && (endpoints.length || values.target))
+  if (
+    (keeps || values.once || values.release) &&
+    (endpoints.length || values.target)
+  )
     throw new Error(
-      "--session, --idle-ms and --once launch Chrome; they cannot attach"
+      "--session, --idle-ms, --once and --release own a browser; they cannot attach"
     );
   let idle = SESSION_IDLE_MS;
   if (values["idle-ms"] !== undefined) {
@@ -425,18 +462,14 @@ export function parseOptions(args: string[]) {
     Boolean(values.personal) || values["personal-profile"] !== undefined;
   // Options that shape a launched Chrome or an attachment.
   const chromeOnly =
-    values.once ||
-    values.headless ||
-    values.profile ||
-    endpoints.length ||
-    values.target;
+    values.headless || values.profile || endpoints.length || values.target;
   if (personal && chromeOnly)
     throw new Error(
-      "--personal drives a tab in your own Chrome profile; it takes no --once, --headless, --profile or attachment options"
+      "--personal drives a tab in your own Chrome profile; it takes no --headless, --profile or attachment options"
     );
   if (values.app !== undefined && (personal || chromeOnly))
     throw new Error(
-      "--app launches a copy of a desktop app; it takes no --personal, --once, --headless, --profile or attachment options"
+      "--app launches a copy of a desktop app; it takes no --personal, --headless, --profile or attachment options"
     );
   if (values.background && !personal)
     throw new Error("--background applies only to a --personal tab");
@@ -492,7 +525,11 @@ export const sessionStatePath = (name: string) => statePath("session", name);
 // claimed again by name stays in the profile it was first claimed in.
 const sessionProfilePath = (name: string) => statePath("profile", name);
 
-async function personalProfile(name: string, wanted: string | undefined) {
+async function personalProfile(
+  name: string,
+  wanted: string | undefined,
+  persist = true
+) {
   const path = sessionProfilePath(name);
   const profile =
     wanted !== undefined
@@ -500,7 +537,7 @@ async function personalProfile(name: string, wanted: string | undefined) {
       : await readFile(path, "utf8")
           .then((text) => JSON.parse(text) as ChromeProfile)
           .catch(() => DEFAULT_PROFILE);
-  await writeFile(path, JSON.stringify(profile), { mode: 0o600 });
+  if (persist) await writeFile(path, JSON.stringify(profile), { mode: 0o600 });
   return profile;
 }
 
@@ -659,7 +696,11 @@ async function sessionState(options: ProbeOptions) {
     options.personal
       ? {
           session: name,
-          personal: await personalProfile(name, options["personal-profile"]),
+          personal: await personalProfile(
+            name,
+            options["personal-profile"],
+            !options.once
+          ),
           background: Boolean(options.background),
           idleMs: options.idle,
         }
@@ -679,21 +720,28 @@ async function sessionState(options: ProbeOptions) {
             idleMs: options.idle,
           }
   );
-  const idleMs = state.idleMs ?? 0;
-  const [amount, unit] =
-    idleMs >= 60000 ? [idleMs / 60000, "minute"] : [idleMs / 1000, "second"];
-  const idle = idleMs
-    ? ` It closes itself after ${amount} idle ${unit}${amount === 1 ? "" : "s"}.`
-    : "";
-  const what = state.personal
-    ? `a tab in your Chrome's ${state.personal.name} profile`
-    : state.app
-      ? `a hidden, read-only copy of ${state.app.name} pid=${state.chromePid} profile=${state.profile}`
-      : `Chrome pid=${state.chromePid} profile=${state.profile}`;
-  console.error(
-    `Claimed browser ${name}: ${what}. ` +
-      `Continue with --session ${name}; release it with --end-session ${name} (or --release on the last probe) when done.${idle}`
-  );
+  if (!options.once) {
+    const idleMs = state.idleMs ?? 0;
+    const [amount, unit] =
+      idleMs >= 60000 ? [idleMs / 60000, "minute"] : [idleMs / 1000, "second"];
+    const idle = idleMs
+      ? ` It closes itself after ${amount} idle ${unit}${amount === 1 ? "" : "s"}.`
+      : "";
+    const what = state.personal
+      ? `a tab in your Chrome's ${state.personal.name} profile`
+      : state.app
+        ? `a hidden, read-only copy of ${state.app.name} pid=${state.chromePid} profile=${state.profile}`
+        : `Chrome pid=${state.chromePid} profile=${state.profile}`;
+    const cont = state.personal
+      ? `--personal --session ${name}`
+      : state.app
+        ? `--app ${JSON.stringify(state.app.name)} --session ${name}`
+        : `--session ${name}`;
+    console.error(
+      `Claimed browser ${name}: ${what}. ` +
+        `Continue with ${cont}; release it with --end-session ${name} (or --release on the last probe) when done.${idle}`
+    );
+  }
   return state;
 }
 
@@ -866,6 +914,8 @@ export async function runProbe<T = unknown>(
           }
         );
       await client?.close().catch(() => {});
+      if (options.once && session?.session)
+        await endSession(session.session).catch(() => {});
     })();
     return cleaning;
   };
@@ -910,7 +960,7 @@ export async function runProbe<T = unknown>(
       );
     if (options.port) endpoint = await browserEndpoint(validPort(options.port));
     if (endpoint) endpoint = await relayEndpoint(validWebSocket(endpoint));
-    else if (!options.once) {
+    else if (!options.once || options.personal || options.app !== undefined) {
       session = await sessionState(options);
       endpoint = session.url;
     }
@@ -1087,8 +1137,14 @@ export async function runProbe<T = unknown>(
         if (result.node) throw new ReturnedNodeError();
         return result.value;
       };
-      const evaluate: Evaluate = (fn, ...args) =>
-        evaluateValue(fn, args).catch((error: Error) => {
+      const evaluate: Evaluate = (fn, ...args) => {
+        if (typeof fn !== "function")
+          return Promise.reject(
+            new TypeError(
+              `evaluate expects a function (e.g. evaluate(() => ...)), got ${typeof fn}`
+            )
+          );
+        return evaluateValue(fn, args).catch((error: Error) => {
           if (
             error instanceof CdpProtocolError &&
             navigated.test(error.message)
@@ -1097,6 +1153,7 @@ export async function runProbe<T = unknown>(
               ". The page navigated while evaluate ran; wait for the new page with waitFor()";
           throw error;
         });
+      };
       const pageUrl = async () => {
         const { targetInfos } = await client.Target.getTargets().catch(() => ({
           targetInfos: [],
@@ -1134,13 +1191,15 @@ export async function runProbe<T = unknown>(
             ),
             delay(1000, null, { ref: false }),
           ]) as Promise<PageSnapshot | null>;
-        const mainSnap = await read("main, [role='main']");
+        const pick = (s: PageSnapshot | null) =>
+          s && Array.isArray(s.elements) && s.elements.length ? s : null;
+        // Prefer open portaled overlays (menus/listboxes/dialogs) over <main>,
+        // since Radix/React portals mount outside <main> while <main> stays populated.
         const snap =
-          mainSnap &&
-          Array.isArray(mainSnap.elements) &&
-          mainSnap.elements.length
-            ? mainSnap
-            : await read(null);
+          pick(await read("[role='menu'], [role='listbox']")) ??
+          pick(await read("[role='dialog'], [role='alertdialog']")) ??
+          pick(await read("main, [role='main']")) ??
+          (await read(null));
         if (!snap || !Array.isArray(snap.elements) || !snap.elements.length)
           return "";
         const items = snap.elements.map((el) => {
@@ -1150,6 +1209,25 @@ export async function runProbe<T = unknown>(
             : `${el.tag} (${el.selector})`;
         });
         return `; visible controls: ${items.join(", ")}`;
+      };
+      // SyntaxError (e.g. invalid CSS selector) and ReferenceError (unbound host
+      // variable in a serialized page fn) will never recover on DOM mutations.
+      const unrecoverablePageError = (error: Error): Error | undefined => {
+        const firstLine = error.message.split("\n")[0] ?? error.message;
+        if (/^SyntaxError:/.test(firstLine)) {
+          if (/not a valid selector/i.test(firstLine)) {
+            return new Error(
+              `${firstLine} (escape special characters with CSS.escape() or use an attribute selector like [id="..."])`
+            );
+          }
+          return error;
+        }
+        if (/^ReferenceError:/.test(firstLine)) {
+          return new Error(
+            `${firstLine} (page functions cannot close over probe variables — pass them via { args: [...] }; for a page global that loads later, read window.<name>)`
+          );
+        }
+        return undefined;
       };
       // Tries from the host with short evaluations until `done` accepts a
       // value: a redirect or reload between tries costs one retry, where one
@@ -1205,6 +1283,8 @@ export async function runProbe<T = unknown>(
                 !navigated.test(failure.message))
             )
               throw failure;
+            const fatal = unrecoverablePageError(failure);
+            if (fatal) throw fatal;
             lastError = failure;
           }
           if (Date.now() >= deadline) break;
@@ -1303,6 +1383,10 @@ export async function runProbe<T = unknown>(
       // Answers as the page changes, through watch; the host poll still covers
       // what no event announces, such as script state or a page with scripts off.
       const waitFor: WaitFor = async (fn, opts = {}) => {
+        if (typeof fn !== "function")
+          throw new TypeError(
+            `waitFor expects a function (e.g. waitFor(() => ...)), got ${typeof fn}`
+          );
         knownOptions("waitFor", opts, POLL_OPTIONS);
         const args = opts.args ?? ([] as never);
         const timeoutMs = opts.timeoutMs ?? 15000;
@@ -1318,30 +1402,29 @@ export async function runProbe<T = unknown>(
           found ? found.value : new Promise<never>(() => {})
         );
         changed.catch(() => {});
+        const polling = poll(
+          "waitFor",
+          async () => {
+            const res = await evaluateOnce(
+              inPageCall(returnByValueInPage, fn, args)
+            );
+            return res.node ? true : res.value;
+          },
+          opts,
+          { timeoutMs: 15000, intervalMs: 250 },
+          Boolean,
+          async (_, error) =>
+            error ? `; last error: ${error}` : await pagePreview(),
+          ended.signal,
+          { delayMs: Math.min(intervalMs, Math.floor(timeoutMs / 2)) }
+        );
+        polling.catch(() => {});
         try {
-          return (await Promise.race([
-            poll(
-              "waitFor",
-              async () => {
-                const res = await evaluateOnce(
-                  inPageCall(returnByValueInPage, fn, args)
-                );
-                return res.node ? true : res.value;
-              },
-              opts,
-              { timeoutMs: 15000, intervalMs: 250 },
-              Boolean,
-              async (_, error) =>
-                error ? `; last error: ${error}` : await pagePreview(),
-              ended.signal,
-              { delayMs: Math.min(intervalMs, Math.floor(timeoutMs / 2)) }
-            ),
-            changed,
-          ])) as never;
+          return (await Promise.race([polling, changed])) as never;
         } finally {
           ended.abort();
           await Promise.race([
-            watching.catch(() => {}),
+            Promise.allSettled([watching, polling]),
             delay(1000, undefined, { ref: false }),
           ]);
         }
@@ -1743,6 +1826,10 @@ export async function runProbe<T = unknown>(
         return file;
       };
       const click: Click = async (target, opts = {}) => {
+        if (typeof target !== "string" && typeof target !== "function")
+          throw new TypeError(
+            `click expects a CSS selector string or finder function, got ${typeof target}`
+          );
         knownOptions("click", opts, CLICK_OPTIONS);
         const { human, ...pollOpts } = opts;
         const [find, args, label] =
@@ -1787,6 +1874,8 @@ export async function runProbe<T = unknown>(
             !navigated.test(failure.message)
           )
             throw failure;
+          const fatal = unrecoverablePageError(failure);
+          if (fatal) throw fatal;
           initialError = failure;
         }
         const timeoutMs = pollOpts.timeoutMs ?? 10000;
@@ -1806,36 +1895,33 @@ export async function runProbe<T = unknown>(
           found ? found.value : new Promise<never>(() => {})
         );
         changed.catch(() => {});
+        const polling = poll(
+          "click",
+          checkPoint,
+          pollOpts,
+          { timeoutMs: 10000, intervalMs: 150 },
+          isPoint,
+          async (last, error) => {
+            const miss = (last as { miss?: string } | undefined)?.miss;
+            const hint =
+              miss === "matched no element" ? await visibleControlsHint() : "";
+            return `: ${label} ${miss ?? `failed: ${error}`}${hint}`;
+          },
+          ended.signal,
+          {
+            delayMs: Math.min(intervalMs, Math.floor(timeoutMs / 2)),
+            last: initialLast,
+            lastError: initialError,
+          }
+        );
+        polling.catch(() => {});
         let point: unknown;
         try {
-          point = await Promise.race([
-            poll(
-              "click",
-              checkPoint,
-              pollOpts,
-              { timeoutMs: 10000, intervalMs: 150 },
-              isPoint,
-              async (last, error) => {
-                const miss = (last as { miss?: string } | undefined)?.miss;
-                const hint =
-                  miss === "matched no element"
-                    ? await visibleControlsHint()
-                    : "";
-                return `: ${label} ${miss ?? `failed: ${error}`}${hint}`;
-              },
-              ended.signal,
-              {
-                delayMs: Math.min(intervalMs, Math.floor(timeoutMs / 2)),
-                last: initialLast,
-                lastError: initialError,
-              }
-            ),
-            changed,
-          ]);
+          point = await Promise.race([polling, changed]);
         } finally {
           ended.abort();
           await Promise.race([
-            watching.catch(() => {}),
+            Promise.allSettled([watching, polling]),
             delay(1000, undefined, { ref: false }),
           ]);
         }
@@ -2037,9 +2123,14 @@ async function main() {
     if (!code.trim()) throw new Error("Provide probe code on stdin or --file");
     snippet = code;
   }
-  const result = await runProbe(options, snippet);
+  const runOptions =
+    options.release && !options.session
+      ? { ...options, session: await claimName() }
+      : options;
+  const result = await runProbe(runOptions, snippet);
   if (result !== undefined) console.log(JSON.stringify(result));
-  if (options.release && options.session) await release(options.session);
+  if (runOptions.release && runOptions.session)
+    await release(runOptions.session);
 }
 
 if (import.meta.main) {

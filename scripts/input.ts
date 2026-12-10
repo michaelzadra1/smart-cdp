@@ -140,10 +140,19 @@ export async function clickPointInPage(
   // Inside a shadow root, the document reports only the shadow host.
   const root = element.getRootNode();
   const hitRoot = root instanceof ShadowRoot ? root : document;
+  // Clicking an associated <label> (floating placeholder or styled checkbox/radio
+  // label) natively focuses or toggles its control.
+  const isTargetHit = (node: Element | null) =>
+    Boolean(
+      node &&
+        (node === element ||
+          element.contains(node) ||
+          node.closest("label")?.control === element)
+    );
   let hit = hitRoot.elementFromPoint(x, y);
   // A target near the viewport edge can sit behind a sticky header or footer
   // while still inside the viewport; centering it uncovers it immediately.
-  if ((!hit || (hit !== element && !element.contains(hit))) && !scrolled) {
+  if (!isTargetHit(hit) && !scrolled) {
     element.scrollIntoView({ block: "center", inline: "center" });
     rect = element.getBoundingClientRect();
     x = rect.x + rect.width / 2;
@@ -151,7 +160,7 @@ export async function clickPointInPage(
     hit = hitRoot.elementFromPoint(x, y);
   }
   if (!hit) return { miss: "is outside the viewport" };
-  if (hit !== element && !element.contains(hit)) {
+  if (!isTargetHit(hit)) {
     const name = `${hit.tagName.toLowerCase()}${hit.id ? `#${hit.id}` : ""}${
       typeof hit.className === "string" && hit.className.trim()
         ? `.${hit.className.trim().split(/\s+/).join(".")}`

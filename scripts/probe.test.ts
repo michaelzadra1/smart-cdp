@@ -124,24 +124,36 @@ test("validates attachment boundaries and DevToolsActivePort", () => {
     ["--session", "x", "--port", "9222", "--target", "t"],
     ["--session", "x", "--idle-ms", "-1"],
     ["--once", "--session", "x"],
-    ["--release"],
     ["--once", "--release"],
     ["--once", "--idle-ms", "5000"],
     ["--once", "--port", "9222", "--target", "t"],
+    ["--release", "--port", "9222", "--target", "t"],
     ["--end-session", "x", "--headless"],
-    ["--personal", "--once"],
     ["--personal", "--headless"],
     ["--personal", "--profile", "/tmp/p"],
     ["--personal", "--port", "9222", "--target", "t"],
-    ["--personal-profile", "Work", "--once"],
     ["--background"],
     ["--app", "Slack", "--personal"],
-    ["--app", "Slack", "--once"],
     ["--app", "Slack", "--headless"],
     ["--app", "Slack", "--profile", "/tmp/p"],
     ["--app", "Slack", "--port", "9222", "--target", "t"],
   ])
     expect(() => parseOptions(args)).toThrow();
+  for (const args of [
+    ["--release"],
+    ["--personal", "--once"],
+    ["--personal-profile", "Work", "--once"],
+    ["--personal", "--release"],
+    ["--app", "Slack", "--once"],
+    ["--app", "Slack", "--release"],
+  ])
+    expect(() => parseOptions(args)).not.toThrow();
+  expect(() => parseOptions(["--url", "https://example.com"])).toThrow(
+    /Unknown option '--url'.*stdin or --file/
+  );
+  expect(() => parseOptions(["https://example.com"])).toThrow(
+    /Unexpected argument.*stdin or --file/
+  );
   expect(parseOptions(["--port", "9222", "--target", "x"]).target).toBe("x");
   for (const ending of ["", "\n", "\r\n"]) {
     expect(
@@ -726,6 +738,9 @@ test("a personal session drives one extension tab until released", async () => {
         claimed.stderr
       )?.[1];
     expect(id, claimed.stderr).toBeDefined();
+    expect(claimed.stderr).toContain(
+      `Continue with --personal --session ${id}`
+    );
     expect(await openedWith()).toBe("--profile-directory=Profile 8");
     expect(await background()).toBe("false");
     // The host strips its root session before the extension sees a command,
@@ -795,6 +810,44 @@ test("a personal session drives one extension tab until released", async () => {
   } finally {
     await cli("", ["--end-session", id ?? ""]);
   }
+  // --once and --release (without --session) close the personal tab automatically.
+  await rm(closed, { force: true });
+  const oneShot = await cli(
+    "return await evaluate(() => 1);",
+    ["--personal-profile", "alex work", "--background", "--once"],
+    probe,
+    [],
+    env
+  );
+  expect(oneShot.status, oneShot.stderr).toBe(0);
+  expect(oneShot.stderr).not.toContain("Claimed browser");
+  expect(await readFile(closed, "utf8")).toBe("closed");
+
+  await rm(closed, { force: true });
+  const oneShotFail = await cli(
+    'throw new Error("boom");',
+    ["--personal-profile", "alex work", "--once"],
+    probe,
+    [],
+    env
+  );
+  expect(oneShotFail.status).toBe(1);
+  expect(await readFile(closed, "utf8")).toBe("closed");
+
+  await rm(closed, { force: true });
+  const autoRelease = await cli(
+    "return await evaluate(() => 1);",
+    ["--personal-profile", "alex work", "--release"],
+    probe,
+    [],
+    env
+  );
+  expect(autoRelease.status, autoRelease.stderr).toBe(0);
+  expect(autoRelease.stderr).toMatch(
+    /Released browser b-[0-9a-f]{6}: closed its tab/
+  );
+  expect(await readFile(closed, "utf8")).toBe("closed");
+
   await rm(directory, { recursive: true, force: true });
 }, 30000);
 
@@ -870,6 +923,9 @@ test("an app session reads a hidden copy of an Electron app until released", asy
       ) ?? [];
     id = name;
     expect(id, claimed.stderr).toBeDefined();
+    expect(claimed.stderr).toContain(
+      `Continue with --app "Smart CDP Fixture" --session ${id}`
+    );
     expect(JSON.parse(claimed.stdout)).toEqual({
       title: "Fixture App",
       press: "Input.dispatchKeyEvent is refused: this session is read-only",
@@ -912,6 +968,28 @@ test("an app session reads a hidden copy of an Electron app until released", asy
     expect(await exists(copy)).toBe(false);
     // The app's own profile is never changed.
     expect(await exists(join(data, "Cache/entry"))).toBe(true);
+    // --once and --release (without --session) work with --app and clean up.
+    const oneShotApp = await run(
+      "return await waitFor(() => document.title);",
+      ["--app", "smart cdp fixture", "--once"]
+    );
+    expect(oneShotApp.status, oneShotApp.stderr).toBe(0);
+    expect(JSON.parse(oneShotApp.stdout)).toBe("Fixture App");
+    expect(oneShotApp.stderr).not.toContain("Claimed browser");
+
+    const releaseApp = await run(
+      "return await waitFor(() => document.title);",
+      ["--app", "smart cdp fixture", "--release"]
+    );
+    expect(releaseApp.status, releaseApp.stderr).toBe(0);
+    expect(JSON.parse(releaseApp.stdout)).toBe("Fixture App");
+    const [, relPid, relCopy = ""] =
+      /quit the copy of Smart CDP Fixture pid=(\d+) and removed (\S+)/.exec(
+        releaseApp.stderr
+      ) ?? [];
+    expect(relPid, releaseApp.stderr).toBeDefined();
+    expect(alive(Number(relPid))).toBe(false);
+    expect(await exists(relCopy)).toBe(false);
   } finally {
     if (id) await run("", ["--end-session", id]);
     await close(server);
@@ -1057,6 +1135,18 @@ test("--release ends the session once its probe succeeds", async () => {
       new RegExp(`Released browser ${name}: closed Chrome pid=\\d+ and removed`)
     );
     expect(await exists(sessionStatePath(name))).toBe(false);
+
+    // --release without --session auto-claims and releases on success, or keeps on error.
+    const autoOk = await cli("return await evaluate(() => 2 + 2);", [
+      "--release",
+    ]);
+    expect(autoOk.status, autoOk.stderr).toBe(0);
+    expect(autoOk.stdout).toBe("4\n");
+    const autoId = /Released browser (b-[0-9a-f]{6}): closed Chrome/.exec(
+      autoOk.stderr
+    )?.[1];
+    expect(autoId, autoOk.stderr).toBeDefined();
+    expect(await exists(sessionStatePath(autoId ?? ""))).toBe(false);
   } finally {
     if (await exists(sessionStatePath(name)))
       await cli("", ["--end-session", name]);
@@ -2073,5 +2163,146 @@ test("session-grounded fixes: SVG styles, inline text spacing, sticky-footer cli
   } finally {
     await close(server);
     await close(corsServer);
+  }
+}, 30000);
+
+test("label-covered inputs, fast-fail page errors, overlay control hints, fn guards, and clean waitFor shutdown", async () => {
+  const server = await serve((_req, res) => {
+    res.setHeader("Content-Type", "text/html");
+    res.end(`<!doctype html>
+      <style>
+        body { margin: 0; font-family: sans-serif; }
+        .field { position: relative; width: 220px; height: 36px; margin: 16px; }
+        .field input { position: absolute; inset: 0; width: 100%; height: 100%; }
+        .field label.ph { position: absolute; inset: 0; z-index: 2; display: flex; align-items: center; padding-left: 8px; }
+        .chk-wrap { position: relative; display: inline-block; width: 160px; height: 32px; margin: 16px; }
+        .chk-wrap input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; }
+        .chk-wrap span { position: absolute; inset: 0; z-index: 2; background: #eee; }
+        .blocked-wrap { position: relative; width: 160px; height: 32px; margin: 16px; }
+        .blocked-wrap button { position: absolute; inset: 0; width: 100%; height: 100%; }
+        .blocked-wrap #real-blocker { position: absolute; inset: 0; z-index: 2; background: rgba(0,0,0,0.4); }
+      </style>
+      <title>Transcript Fixes</title>
+      <body>
+        <main>
+          <div class="field">
+            <input id="user" name="UserName" type="text" />
+            <label class="ph" for="user"><span>Username</span></label>
+          </div>
+          <label class="chk-wrap">
+            <input id="agree" type="checkbox" />
+            <span>I agree</span>
+          </label>
+          <div class="blocked-wrap">
+            <button id="blocked-btn">Blocked</button>
+            <div id="real-blocker"></div>
+          </div>
+          <button id="main-btn">Main Button</button>
+        </main>
+        <div role="dialog" style="display:none"><button id="hidden-dlg-btn">Hidden Dialog</button></div>
+        <div role="menu" style="position:fixed;right:20px;top:20px;width:160px;background:#fff;border:1px solid #ccc">
+          <div role="menuitem" id="menu-delete">Delete item</div>
+        </div>
+        <script>
+          setTimeout(() => {
+            const p = document.createElement("p");
+            p.id = "delayed";
+            p.textContent = "ready-later";
+            document.body.appendChild(p);
+          }, 180);
+        </script>
+      </body>`);
+  });
+  try {
+    const url = `http://127.0.0.1:${portOf(server)}/`;
+    const result = await runProbe(
+      parseOptions(["--once"]),
+      async ({ goto, click, fill, waitFor, evaluate }) => {
+        await goto(url, { wait: "dom" });
+        // Input covered by its associated <label for="..."> (floating placeholder).
+        await fill("#user", "ada", { fast: true });
+        const userVal = await evaluate(
+          () => (document.getElementById("user") as HTMLInputElement).value
+        );
+        // Checkbox covered by a wrapping <label> + <span>.
+        await click("#agree");
+        const agreed = await evaluate(
+          () => (document.getElementById("agree") as HTMLInputElement).checked
+        );
+        // Unrelated overlay still blocks click.
+        const blockedErr = await click("#blocked-btn", {
+          timeoutMs: 400,
+        }).catch(message);
+        // Invalid CSS selector fast-fails on SyntaxError instead of waiting timeoutMs.
+        const tSyn = Date.now();
+        const synErr = await click("#_tt$mdb", { timeoutMs: 8000 }).catch(
+          message
+        );
+        const synMs = Date.now() - tSyn;
+        // ReferenceError in waitFor fast-fails instead of waiting timeoutMs.
+        const tRef = Date.now();
+        const refErr = await waitFor(
+          (() => {
+            // @ts-expect-error intentionally unbound in page
+            return missingProbeVar;
+          }) as () => unknown,
+          { timeoutMs: 8000 }
+        ).catch(message);
+        const refMs = Date.now() - tRef;
+        // Transient TypeError (null deref before element mounts) still retries and succeeds.
+        const delayedText = await waitFor(
+          () => (document.getElementById("delayed") as HTMLElement).textContent,
+          { timeoutMs: 3000 }
+        );
+        // Missing-click hint prefers visible portaled menu over hidden dialog and <main>.
+        const portalHint = await click("#no-such-item", {
+          timeoutMs: 300,
+        }).catch(message);
+        // Non-function guards fail immediately with a clear TypeError.
+        const evalStrErr = await evaluate("location.href" as never).catch(
+          message
+        );
+        const waitStrErr = await waitFor("true" as never).catch(message);
+        return {
+          userVal,
+          agreed,
+          blockedErr,
+          synErr,
+          synMs,
+          refErr,
+          refMs,
+          delayedText,
+          portalHint,
+          evalStrErr,
+          waitStrErr,
+        };
+      }
+    );
+
+    expect(result.userVal).toBe("ada");
+    expect(result.agreed).toBe(true);
+    expect(result.blockedErr).toContain("covered by <div#real-blocker>");
+    expect(result.synErr).toMatch(/SyntaxError.*CSS\.escape/);
+    expect(result.synMs).toBeLessThan(2000);
+    expect(result.refErr).toMatch(/ReferenceError.*\{ args: \[\.\.\.\] \}/);
+    expect(result.refMs).toBeLessThan(2000);
+    expect(result.delayedText).toBe("ready-later");
+    expect(result.portalHint).toContain("#menu-delete");
+    expect(result.portalHint).not.toContain("#main-btn");
+    expect(result.portalHint).not.toContain("#hidden-dlg-btn");
+    expect(result.evalStrErr).toMatch(/evaluate expects a function/);
+    expect(result.waitStrErr).toMatch(/waitFor expects a function/);
+
+    // Returning immediately after waitFor drains its racing poll with no shutdown warning.
+    const clean = await cli(
+      `await goto(${JSON.stringify(url)}, { wait: "dom" });
+       return await waitFor(() => document.getElementById("delayed")?.textContent);`,
+      ["--once"]
+    );
+    expect(clean.status, clean.stderr).toBe(0);
+    expect(JSON.parse(clean.stdout)).toBe("ready-later");
+    expect(clean.stderr).not.toContain("Unanswered CDP commands at shutdown");
+  } finally {
+    await close(server);
   }
 }, 30000);
