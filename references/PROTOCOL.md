@@ -262,3 +262,24 @@ cdp.on(`Page.javascriptDialogOpening.${sessionId}`, ({ type, message }) => {
   void send("Page.handleJavaScriptDialog", { accept: false });
 });
 ```
+
+## Permissions
+
+Chrome's top-left permission bubbles (Web MIDI, geolocation, microphone, camera,
+notifications, clipboard) cannot be clicked through the DOM and can stall
+feature init or block focus. In isolated Chrome, pre-grant or deny permissions
+for an origin before `goto()` using the browser-level `Browser` domain:
+
+```js
+await cdp.send("Browser.grantPermissions", {
+  origin: "http://localhost:3000",
+  permissions: ["midi", "midiSysex"],
+});
+```
+
+Other common permission names: `"geolocation"`, `"notifications"`,
+`"audioCapture"`, `"videoCapture"`, `"clipboardReadWrite"`,
+`"clipboardSanitizedWrite"`. Use `Browser.setPermission` (with
+`setting: "granted" | "denied" | "prompt"`) to test denied states, and
+`Browser.resetPermissions` to clear overrides. Unavailable in `--personal`
+(where `cdp` has no `Browser` domain).

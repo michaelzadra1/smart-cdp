@@ -209,7 +209,7 @@ IndexedDB/Redux reading and the Slack recipe.
 
 Read only the file the task needs:
 
-- [PROTOCOL.md](references/PROTOCOL.md): network/response body capture, hover/drag/scroll, viewport emulation, OOPIFs, workers, popups/new tabs, dialogs.
+- [PROTOCOL.md](references/PROTOCOL.md): network/response body capture, hover/drag/scroll, viewport emulation, OOPIFs, workers, popups/new tabs, dialogs, permissions (`Browser.grantPermissions`).
 - [LIFECYCLE.md](references/LIFECYCLE.md): persistent `--profile` sign-in, loading the `--personal` extension, cold rotation, attaching to an authorized existing debug port.
 - [CAPTCHA.md](references/CAPTCHA.md): reCAPTCHA checkbox, Cloudflare Turnstile, HUMAN/PerimeterX Press & Hold, custom challenge layouts.
 - [DIAGNOSIS.md](references/DIAGNOSIS.md): diagnosing a failing scraper or blocked page, comparing working vs failing paths, avoiding false evidence.
