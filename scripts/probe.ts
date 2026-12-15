@@ -613,7 +613,7 @@ async function relayEndpoint(endpoint: string) {
   const live = await liveState(path);
   if (live) return live.url;
   const state = await startRelay(path, { endpoint }, (pid) =>
-    console.error(
+    console.warn(
       `Started relay pid=${pid}; approve Chrome's remote-debugging prompt if shown`
     )
   );
@@ -737,7 +737,7 @@ async function sessionState(options: ProbeOptions) {
       : state.app
         ? `--app ${JSON.stringify(state.app.name)} --session ${name}`
         : `--session ${name}`;
-    console.error(
+    console.warn(
       `Claimed browser ${name}: ${what}. ` +
         `Continue with ${cont}; release it with --end-session ${name} (or --release on the last probe) when done.${idle}`
     );
@@ -783,7 +783,7 @@ async function closeOrphan(name: string, state: RelayState) {
     if (!(await waitForExit(state.chromePid, 5000)))
       process.kill(state.chromePid, "SIGKILL");
     await removeProfile();
-    console.error(
+    console.warn(
       `Closed Chrome pid=${state.chromePid} left running by browser ${name}'s killed host` +
         (state.keptProfile ? "" : ` and removed ${state.profile}`)
     );
@@ -813,7 +813,7 @@ async function sessionTab(cdp: CdpClient, recorded: string | undefined) {
         return open({ newWindow: true });
       })
     ).targetId;
-  console.error(`Claimed tab ${recorded} is gone; continuing on ${targetId}`);
+  console.warn(`Claimed tab ${recorded} is gone; continuing on ${targetId}`);
   return targetId;
 }
 
@@ -969,7 +969,7 @@ export async function runProbe<T = unknown>(
         headless: options.headless,
         profile: options.profile,
         keepClient: true,
-        log: console.error,
+        log: console.warn,
         signal: launchAbort.signal,
       });
       chrome = await launching;
@@ -2087,15 +2087,15 @@ export async function runProbe<T = unknown>(
 async function release(name: string) {
   const state = await endSession(name);
   if (state?.personal)
-    console.error(
+    console.warn(
       `Released browser ${state.session}: closed its tab in your Chrome`
     );
   else if (state?.app)
-    console.error(
+    console.warn(
       `Released browser ${state.session}: quit the copy of ${state.app.name} pid=${state.chromePid} and removed ${state.profile}`
     );
   else if (state)
-    console.error(
+    console.warn(
       `Released browser ${state.session}: closed Chrome pid=${state.chromePid}` +
         (state.keptProfile
           ? `; kept profile ${state.profile}`
