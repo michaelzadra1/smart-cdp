@@ -489,7 +489,11 @@ export function snapshotInPage(
 }
 
 /** In page: compact title + visible text preview for actionable timeout errors. */
-export function pagePreviewInPage(): { title: string; text: string } {
+export function pagePreviewInPage(): {
+  title: string;
+  text: string;
+  iframes: number;
+} {
   const skipTags = new Set(["SCRIPT", "STYLE", "NOSCRIPT", "TEMPLATE", "SVG"]);
   const parts: string[] = [];
   let len = 0;
@@ -517,6 +521,7 @@ export function pagePreviewInPage(): { title: string; text: string } {
   return {
     title: document.title,
     text: parts.join(" ").trim().slice(0, 200),
+    iframes: document.querySelectorAll("iframe").length,
   };
 }
 

@@ -111,8 +111,17 @@ export async function clickPointInPage(
   find: (...args: unknown[]) => unknown,
   args: unknown[]
 ): Promise<Point | { miss: string }> {
-  const element = find(...args);
-  if (!(element instanceof Element)) return { miss: "matched no element" };
+  const element = find(...args) as Element | null | undefined;
+  // Cross-realm check so elements returned from same-origin iframes work too.
+  if (
+    !element ||
+    typeof element !== "object" ||
+    (element as Node).nodeType !== 1 ||
+    typeof element.getBoundingClientRect !== "function"
+  )
+    return { miss: "matched no element" };
+  const doc = element.ownerDocument ?? document;
+  const win = doc.defaultView ?? window;
   let rect = element.getBoundingClientRect();
   if (!rect.width || !rect.height) {
     const tag = element.tagName.toLowerCase();
@@ -128,18 +137,21 @@ export async function clickPointInPage(
   if (
     rect.right <= 0 ||
     rect.bottom <= 0 ||
-    rect.left >= innerWidth ||
-    rect.top >= innerHeight
+    rect.left >= win.innerWidth ||
+    rect.top >= win.innerHeight
   ) {
     element.scrollIntoView({ block: "center", inline: "center" });
     rect = element.getBoundingClientRect();
     scrolled = true;
   }
-  let x = rect.x + rect.width / 2;
-  let y = rect.y + rect.height / 2;
+  let localX = rect.x + rect.width / 2;
+  let localY = rect.y + rect.height / 2;
   // Inside a shadow root, the document reports only the shadow host.
   const root = element.getRootNode();
-  const hitRoot = root instanceof ShadowRoot ? root : document;
+  const hitRoot =
+    typeof win.ShadowRoot === "function" && root instanceof win.ShadowRoot
+      ? root
+      : doc;
   // Clicking an associated <label> (floating placeholder or styled checkbox/radio
   // label) natively focuses or toggles its control.
   const isTargetHit = (node: Element | null) =>
@@ -149,15 +161,15 @@ export async function clickPointInPage(
           element.contains(node) ||
           node.closest("label")?.control === element)
     );
-  let hit = hitRoot.elementFromPoint(x, y);
+  let hit = hitRoot.elementFromPoint(localX, localY);
   // A target near the viewport edge can sit behind a sticky header or footer
   // while still inside the viewport; centering it uncovers it immediately.
   if (!isTargetHit(hit) && !scrolled) {
     element.scrollIntoView({ block: "center", inline: "center" });
     rect = element.getBoundingClientRect();
-    x = rect.x + rect.width / 2;
-    y = rect.y + rect.height / 2;
-    hit = hitRoot.elementFromPoint(x, y);
+    localX = rect.x + rect.width / 2;
+    localY = rect.y + rect.height / 2;
+    hit = hitRoot.elementFromPoint(localX, localY);
   }
   if (!hit) return { miss: "is outside the viewport" };
   if (!isTargetHit(hit)) {
@@ -166,8 +178,41 @@ export async function clickPointInPage(
         ? `.${hit.className.trim().split(/\s+/).join(".")}`
         : ""
     }`;
-    return { miss: `is covered by <${name.slice(0, 80)}>` };
+    const label = (
+      hit.getAttribute("aria-label") ||
+      (hit as HTMLElement).textContent ||
+      ""
+    )
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 40);
+    return {
+      miss: `is covered by <${name.slice(0, 80)}>${label ? ` ${JSON.stringify(label)}` : ""}`,
+    };
   }
+  // Translate same-origin iframe coordinates into top-level viewport pixels.
+  let offsetX = 0;
+  let offsetY = 0;
+  let curWin: Window | null = win;
+  while (curWin && curWin !== window) {
+    const frame = curWin.frameElement;
+    if (!frame) break;
+    let fr = frame.getBoundingClientRect();
+    if (
+      fr.right <= 0 ||
+      fr.bottom <= 0 ||
+      fr.left >= (curWin.parent?.innerWidth ?? innerWidth) ||
+      fr.top >= (curWin.parent?.innerHeight ?? innerHeight)
+    ) {
+      frame.scrollIntoView({ block: "center", inline: "center" });
+      fr = frame.getBoundingClientRect();
+    }
+    offsetX += fr.x;
+    offsetY += fr.y;
+    curWin = curWin.parent;
+  }
+  const x = offsetX + localX;
+  const y = offsetY + localY;
   const unpainted = !performance.getEntriesByType("paint").length;
   // A hidden tab paints nothing, yet takes input; pressAt forces its first frame.
   if (document.visibilityState !== "visible") return { x, y, unpainted };

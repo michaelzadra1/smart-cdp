@@ -15,7 +15,7 @@ description: >-
   repository's production runtime or infrastructure.
 metadata:
   author: Michael Zadra
-  version: "6.7.0"
+  version: "6.8.0"
 ---
 
 # Smart CDP
@@ -43,17 +43,18 @@ return { ...page, ...found };
 JS
 ```
 
-stdin is an async JavaScript function body: static `import` statements fail, so
-use `Bun.file`/`Bun.write` directly or `await import("node:fs/promises")` for
-Node modules. `--file /path/probe.ts` takes a default-exported async function
-typed with `ProbeContext` from `scripts/probe.ts`. Result JSON prints to stdout;
-diagnostics go to stderr. Default deadline is 120 s (`--timeout-ms`).
+stdin (or `-e` / `--eval <code>` for one-liners) is an async JavaScript function
+body: static `import` statements fail, so use `Bun.file`/`Bun.write` directly or
+`await import("node:fs/promises")` for Node modules. `--file /path/probe.ts`
+takes a default-exported async function typed with `ProbeContext` from
+`scripts/probe.ts`. Result JSON prints to stdout; diagnostics go to stderr.
+Default deadline is 120 s (`--timeout-ms`).
 
 | Context helper | Behavior |
 | --- | --- |
 | `goto(url, { wait, quietMs, timeoutMs, maxInFlight })` | Navigates and waits: `"settle"` (default: parsed DOM + 300 ms quiet, 5 s cap, ignoring SSE/WebSocket/Media/beacons; pass `maxInFlight: 2` on polling/ad-heavy pages), `"dom"` (`DOMContentLoaded`, fast before `waitFor`), `"load"`, or `"none"`. Returns `{ url, status, settled }` |
 | `snapshot({ selector, maxText, maxElements })` | Returns `{ url, title, text, elements }` with clean visible text (3,000 chars; skips `<script>`/`<style>`/`<noscript>`/hidden nodes) and visible interactive controls with verified CSS selectors ready for `click()` (60 max) |
-| `scroll(y \| "bottom" \| "top" \| { x, y, to, selector })` | Scrolls immediately (`behavior: "instant"`) and returns `{ x, y, width, height, atBottom }`; safe in hidden/background tabs (`withTab`, `--background`) where `mouseWheel` and implicit-return `window.scrollBy()` hang |
+| `scroll(deltaY \| "bottom" \| "top" \| { x, y, to, selector })` | Scrolls immediately (`behavior: "instant"`) by a relative pixel delta (`scroll(600)` / `{ y: 600 }`) or to `"top"`/`"bottom"`, returning `{ x, y, width, height, atBottom }`; safe in hidden/background tabs (`withTab`, `--background`) where `mouseWheel` and implicit-return `window.scrollBy()` hang |
 | `evaluate(fn, ...args)` | Runs a self-contained page function with JSON args and returns its JSON value (returning a DOM element throws) |
 | `waitFor(fn, { args, timeoutMs, intervalMs })` | Event-driven on DOM mutations and page events (plus host fallback); returns the first truthy value (`true` if `fn` returns a DOM node), survives redirects/reloads, throws after `timeoutMs` (15 s) with a page preview |
 | `waitForResponse(match, { timeoutMs, body })` | Event-driven capture of the next response (including 3xx redirects) whose URL matches a string, `RegExp` or predicate `(info) => boolean`; waits for `loadingFinished` and returns `{ url, status, headers, mimeType, body, json }` (15 s default), or rejects immediately with HTTP status on CORS/network failure. Start it before the action that triggers the request |
@@ -62,6 +63,8 @@ diagnostics go to stderr. Default deadline is 120 s (`--timeout-ms`).
 | `sleep(ms)` | Pauses for `ms` milliseconds; use only for deliberate pacing or scroll dwell inside loops, never instead of `waitFor`, `waitForResponse` or `settle` |
 | `click`, `fill`, `type`, `press` | Trusted CDP input; see [Acting on a page](#acting-on-a-page) |
 | `screenshot(path, { fullPage })` | Captures `.png`, `.jpg` or `.webp` (creating parent dirs) and returns its absolute path |
+| `setViewport(w, h, { deviceScaleFactor, mobile })` | Sets viewport metrics via `Emulation.setDeviceMetricsOverride` (also accepts `{ width, height, deviceScaleFactor, mobile }`) |
+| `captureErrors({ warnings })` | Opt-in: enables `Runtime` and returns a live `string[]` of uncaught exceptions and `console.error` calls (plus `console.warn` when `warnings: true`) |
 | `send(method, params)`, `on(event, fn)` | Sends any CDP command to the bound page, or subscribes to a page-scoped CDP event (returns unsubscribe, auto-cleans on exit; `Network` and `Page` are already enabled) |
 | `cdp`, `sessionId`, `targetId` | Browser-level CDP client and page IDs for events, targets and popups ([PROTOCOL.md](references/PROTOCOL.md)) |
 | `clickRecaptchaCheckbox`, `clickTurnstileCheckbox`, `holdPressAndHoldButton` | Handles visible challenges ([CAPTCHA.md](references/CAPTCHA.md)) |
@@ -123,18 +126,21 @@ probes ([LIFECYCLE.md](references/LIFECYCLE.md#signing-in)).
 ## Acting on a page
 
 ```js
-await click("button[aria-label='Year']"); // CSS selector, or finder fn
+await click("button[aria-label='Year']"); // CSS selector, { x, y }, or finder fn
 await click((t) => [...document.querySelectorAll("[role=option]")]
   .find((o) => o.textContent.trim() === t), { args: ["2024"] });
+await click({ x: 320, y: 240 }); // viewport CSS pixels (canvas, cross-origin iframe)
 await fill("input[name=q]", "ada@example.com"); // clicks, clears (Meta+a + Backspace), types
 await press("Enter"); // named key, US char ("-"), or chord ("Meta+a", "Shift+Tab")
 ```
 
-`click` checks immediately (picking the first visible match for a CSS selector),
-then waits event-driven up to `timeoutMs` (10 s) until the target is visible,
-steady and uncovered, scrolls it into view (re-centering if behind a sticky bar)
-and presses its center. On timeout it reports missing (with visible controls),
-zero-size or the covering element. `fill(target, text, { fast, human, clear })`
+`click` checks immediately (picking the first visible match for a CSS selector,
+and resolving same-origin iframe elements automatically), then waits
+event-driven up to `timeoutMs` (10 s) until the target is visible, steady and
+uncovered, scrolls it into view (re-centering if behind a sticky bar) and
+presses its center; pass `{ x, y }` to press viewport CSS pixels directly
+(canvases, cross-origin iframes). On timeout it reports missing (with visible
+controls), zero-size or the covering element (with its text/label). `fill(target, text, { fast, human, clear })`
 clicks, clears existing text unless `clear: false`, and types; use `{ fast: true }`
 on `fill` or `type` for long non-sensitive queries/filters, and `{ human: true }`
 on `click`, `fill` or `type` for bot-manager-guarded sign-in or checkout forms
@@ -158,12 +164,13 @@ timeout. Headless sessions require `--headless` on every probe. Run one probe at
 a time per session; idle sessions close after 30 minutes (`--idle-ms`, `0` keeps
 open).
 
-End sessions when done (unless the user asked to keep the window open): add
-**`--release`** to your final probe (or on a single probe without `--session`)
-to close the browser in the same turn once it succeeds (keeps it on failure), or
-run `--end-session <id>` **with no other flags** (no `--personal`, `--session`
-or `--app`). Use **`--once`** for a single-probe run that always closes on exit
-(works with isolated Chrome, `--personal` and `--app`).
+End sessions when done (unless the user asked to keep the window open): use
+**`--once`** for any single-probe run so it always closes on exit—even on error
+or timeout (works with isolated Chrome, `--personal` and `--app`). For a
+multi-probe `--session <id>`, add **`--release`** to your final probe to close
+the browser once it succeeds (keeps it on failure), or run
+`--end-session <id>` **with no other flags** (no `--personal`, `--session` or
+`--app`).
 
 Each probe gets fresh CDP sessions, so enabled domains and `Fetch.enable` reset
 between probes. Details: [LIFECYCLE.md](references/LIFECYCLE.md#claimed-browsers).

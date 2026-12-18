@@ -144,12 +144,23 @@ visible bounds and send `mouseMoved`, `mousePressed` and `mouseReleased`
 through `send("Input.dispatchMouseEvent", ...)`, then inspect the actual
 resulting state.
 
-To review a layout at another size, set the viewport with
-`Emulation.setDeviceMetricsOverride` and the pointer with
-`Emulation.setTouchEmulationEnabled`, then take a viewport `screenshot`, not
-a full-page one, so the image matches that viewport. Width and
-pointer are independent: a narrow desktop window still has a mouse, so check
-touch and hover affordances in all four width × pointer combinations.
+To review a layout at another size, call
+`setViewport(width, height, { deviceScaleFactor, mobile })` (which wraps
+`Emulation.setDeviceMetricsOverride`) and `Emulation.setTouchEmulationEnabled`
+for pointer emulation, then take a viewport `screenshot`, not a full-page one,
+so the image matches that viewport. Width and pointer are independent: a narrow
+desktop window still has a mouse, so check touch and hover affordances in all
+four width × pointer combinations.
+
+To upload a file without popping a native OS file picker, enable
+`Page.setInterceptFileChooserDialog({ enabled: true })` before clicking the
+upload trigger, wait for `Page.fileChooserOpened`, and pass its `backendNodeId`
+to `DOM.setFileInputFiles({ files: ["/abs/path"], backendNodeId })`. If the
+`<input type="file">` lives inside an iframe or `DOM.setFileInputFiles` reports
+`No node found for given backend id`, call
+`DOM.getDocument({ depth: -1, pierce: true })` first so CDP populates the
+iframe's node tree (or locate the input with `DOM.querySelector` /
+`DOM.describeNode` and pass its `backendNodeId`).
 
 ## Targets and child sessions
 

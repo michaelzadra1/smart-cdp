@@ -84,10 +84,11 @@ export type WaitFor = <A extends unknown[], R>(
 ) => Promise<WaitForValue<Awaited<R>>>;
 
 type ClickOptions<A> = PollOptions<A> & { human?: boolean };
+type ClickPoint = { x: number; y: number };
 
-/** Waits for the element, then presses it with trusted CDP mouse input. */
+/** Waits for the element (or takes a viewport { x, y } point), then presses with trusted CDP mouse input. */
 export type Click = <A extends unknown[]>(
-  target: string | ((...args: A) => Element | null | undefined),
+  target: string | ClickPoint | ((...args: A) => Element | null | undefined),
   options?: ClickOptions<A>
 ) => Promise<void>;
 
@@ -195,6 +196,24 @@ export type Screenshot = (
   options?: { fullPage?: boolean }
 ) => Promise<string>;
 
+type ViewportOptions = {
+  deviceScaleFactor?: number;
+  mobile?: boolean;
+};
+
+/** Sets viewport dimensions via Emulation.setDeviceMetricsOverride. */
+export type SetViewport = {
+  (width: number, height: number, options?: ViewportOptions): Promise<void>;
+  (options: { width: number; height: number } & ViewportOptions): Promise<void>;
+};
+
+type CaptureErrorsOptions = { warnings?: boolean };
+
+/** Opt-in: enables Runtime and collects uncaught page exceptions + console errors into the returned array. */
+export type CaptureErrors = (
+  options?: CaptureErrorsOptions
+) => Promise<string[]>;
+
 /** Page-bound helpers shared by the main tab and any background tab opened with `withTab`. */
 export type PageContext = {
   send: Send;
@@ -209,6 +228,8 @@ export type PageContext = {
   snapshot: Snapshot;
   scroll: Scroll;
   screenshot: Screenshot;
+  setViewport: SetViewport;
+  captureErrors: CaptureErrors;
   click: Click;
   fill: Fill;
   type: (text: string, options?: TypeOptions) => Promise<void>;
@@ -234,11 +255,15 @@ const SESSION_IDLE_MS = 30 * 60 * 1000;
 
 const POLL_OPTIONS = ["args", "timeoutMs", "intervalMs"];
 const CLICK_OPTIONS = ["args", "timeoutMs", "intervalMs", "human"];
+const CLICK_POINT_OPTIONS = ["human"];
 const SETTLE_OPTIONS = ["quietMs", "timeoutMs", "maxInFlight"];
 const GOTO_OPTIONS = ["wait", "quietMs", "timeoutMs", "maxInFlight"];
 const GOTO_WAITS = new Set<GotoWait>(["settle", "dom", "load", "none"]);
 const SNAPSHOT_OPTIONS = ["selector", "maxText", "maxElements"];
 const SCROLL_OPTIONS = ["x", "y", "to", "selector"];
+const VIEWPORT_OPTIONS = ["width", "height", "deviceScaleFactor", "mobile"];
+const VIEWPORT_EXTRA_OPTIONS = ["deviceScaleFactor", "mobile"];
+const CAPTURE_ERRORS_OPTIONS = ["warnings"];
 const TYPE_OPTIONS = ["fast", "human"];
 const FILL_OPTIONS = [
   "args",
@@ -274,6 +299,7 @@ class TabClosedError extends Error {
 }
 
 const usage = `Usage: bun <skill>/scripts/probe.ts [options] < probe.js
+  -e, --eval <code>      Run an inline async JS body instead of reading stdin
   --file <path>          Import a .ts/.js module exporting default async (context)
   --session <id>         Continue in the browser claimed under this ID (or claim
                          one with a name you choose); its tab keeps its page
@@ -313,12 +339,13 @@ An --app session binds the app's main window; it refuses input, navigation and
 request interception, and --end-session quits the copy and deletes its profile.
 Attachment goes through a per-browser relay that keeps one approved connection
 open (idle exit after 5 minutes), so Chrome asks to allow debugging only once.
-CHROME_BIN overrides executable discovery. Requires macOS, Bun and Chrome.
-stdin is an async JavaScript function body. --file paths resolve from your cwd;
+CHROME_BIN overrides executable discovery. Requires Bun and Chrome (--personal and --app require macOS).
+stdin and --eval take an async JavaScript function body. --file paths resolve from your cwd;
 type a --file probe with the ProbeContext type exported by probe.ts.
 Context: { cdp, send, on, sessionId, targetId, evaluate, goto, settle, waitFor,
-  waitForResponse, snapshot, scroll, screenshot, click, fill, type, press,
-  withTab, sleep, clickRecaptchaCheckbox, clickTurnstileCheckbox, holdPressAndHoldButton }
+  waitForResponse, snapshot, scroll, screenshot, setViewport, captureErrors,
+  click, fill, type, press, withTab, sleep, clickRecaptchaCheckbox,
+  clickTurnstileCheckbox, holdPressAndHoldButton }
 send(method, params) addresses the bound page. on(event, fn) subscribes to a
   page-scoped CDP event (returns unsubscribe; cleans up on exit; Network and Page
   are already enabled). cdp is the browser-level CDP client.
@@ -336,14 +363,21 @@ matching network response (including 3xx redirects) to finish loading and return
 CORS or network failure.
 snapshot({ selector, maxText = 3000, maxElements = 60 }) returns normalized page
 text plus visible interactive elements with verified CSS selectors for click().
+scroll(deltaY | "top" | "bottom" | { x, y, to, selector }) scrolls immediately
+by a relative pixel delta (e.g. scroll(600)) or to "top"/"bottom", and returns
+{ x, y, width, height, atBottom }.
 screenshot(path, { fullPage }) saves a .png, .jpg or .webp, creating its folder,
 and returns its path.
+setViewport(width, height, { deviceScaleFactor = 1, mobile = false }) or
+setViewport({ width, height, deviceScaleFactor, mobile }) sets viewport metrics.
+captureErrors({ warnings = false }) opts into Runtime.enable and returns a live
+string[] of uncaught exceptions and console errors (plus warnings if requested).
 waitFor(fn, { args, timeoutMs = 15000, intervalMs = 250 }) returns fn's first truthy
 value (true for a matched DOM node), event-driven on DOM/page changes with host
 fallback; survives redirects.
-click(selector | fn, { args, timeoutMs = 10000, intervalMs = 150, human }) waits
-event-driven until visible and uncovered, then sends trusted mouse input
-(human: true moves along a curved pointer path for bot-sensitive forms).
+click(selector | { x, y } | fn, { args, timeoutMs = 10000, intervalMs = 150, human })
+waits event-driven until visible and uncovered (or presses viewport { x, y }),
+then sends trusted mouse input (human: true moves along a curved pointer path).
 fill(selector | fn, text, { args, timeoutMs, fast, human, clear }) clicks, clears with
 trusted Meta+a + Backspace, and types text.
 type(text, { fast, human }) sends trusted keystrokes (fast: true uses instant
@@ -360,6 +394,7 @@ type ProbeOptions = ReturnType<typeof parseOptions>;
 
 export function parseOptions(args: string[]) {
   let values: {
+    eval?: string;
     file?: string;
     headless?: boolean;
     profile?: string;
@@ -383,6 +418,7 @@ export function parseOptions(args: string[]) {
     ({ values } = parseArgs({
       args,
       options: {
+        eval: { type: "string", short: "e" },
         file: { type: "string" },
         headless: { type: "boolean" },
         profile: { type: "string" },
@@ -409,11 +445,18 @@ export function parseOptions(args: string[]) {
       err.code === "ERR_PARSE_ARGS_UNKNOWN_OPTION" ||
       err.code === "ERR_PARSE_ARGS_UNEXPECTED_POSITIONAL"
     ) {
+      const msg =
+        err.message.length > 120
+          ? `${err.message.slice(0, 120).replace(/\s+/g, " ")}…'`
+          : err.message;
       throw new Error(
-        `${err.message} (probe.ts reads an async JS body from stdin or --file; run with --help for options)`
+        `${msg} (probe.ts reads an async JS body from stdin, --eval (-e), or --file; run with --help for options)`
       );
     }
     throw error;
+  }
+  if (values.file !== undefined && values.eval !== undefined) {
+    throw new Error("Choose either --file or --eval, not both");
   }
   const timeout = Number(values["timeout-ms"]);
   if (!Number.isSafeInteger(timeout) || timeout <= 0 || timeout > 2147483647) {
@@ -1173,13 +1216,16 @@ export async function runProbe<T = unknown>(
         const preview = (await Promise.race([
           evaluateOnce(inPageCall(pagePreviewInPage)).catch(() => null),
           delay(1000, null, { ref: false }),
-        ])) as { title?: unknown; text?: unknown } | null;
+        ])) as { title?: unknown; text?: unknown; iframes?: unknown } | null;
         if (!preview || typeof preview.title !== "string") return "";
         const text = typeof preview.text === "string" ? preview.text : "";
-        if (!preview.title && !text) return "";
+        const iframes =
+          typeof preview.iframes === "number" ? preview.iframes : 0;
+        if (!preview.title && !text && !iframes) return "";
         const parts = [
           preview.title ? `title=${JSON.stringify(preview.title)}` : "",
           text ? `text=${JSON.stringify(text)}` : "",
+          iframes > 0 ? `iframes=${iframes}` : "",
         ].filter(Boolean);
         return `; page ${parts.join(" ")}`;
       };
@@ -1825,10 +1871,109 @@ export async function runProbe<T = unknown>(
         await writeFile(file, Buffer.from(data, "base64"));
         return file;
       };
+      const setViewport: SetViewport = async (
+        first: number | ({ width: number; height: number } & ViewportOptions),
+        second?: number,
+        third?: ViewportOptions
+      ) => {
+        let width: number;
+        let height: number;
+        let deviceScaleFactor = 1;
+        let mobile = false;
+        if (typeof first === "object" && first !== null) {
+          knownOptions("setViewport", first, VIEWPORT_OPTIONS);
+          ({ width, height, deviceScaleFactor = 1, mobile = false } = first);
+        } else {
+          if (third) knownOptions("setViewport", third, VIEWPORT_EXTRA_OPTIONS);
+          width = first;
+          height = second as number;
+          deviceScaleFactor = third?.deviceScaleFactor ?? 1;
+          mobile = third?.mobile ?? false;
+        }
+        if (
+          !Number.isFinite(width) ||
+          width <= 0 ||
+          !Number.isFinite(height) ||
+          height <= 0
+        )
+          throw new TypeError(
+            "setViewport expects positive finite width and height"
+          );
+        if (!Number.isFinite(deviceScaleFactor) || deviceScaleFactor < 0)
+          throw new TypeError(
+            "setViewport: deviceScaleFactor must be a non-negative finite number"
+          );
+        await send("Emulation.setDeviceMetricsOverride", {
+          width: Math.round(width),
+          height: Math.round(height),
+          deviceScaleFactor,
+          mobile,
+        });
+      };
+      const captureErrors: CaptureErrors = async (opts = {}) => {
+        knownOptions("captureErrors", opts, CAPTURE_ERRORS_OPTIONS);
+        const errors: string[] = [];
+        await send("Runtime.enable");
+        on("Runtime.exceptionThrown", (event) => {
+          const details = event.exceptionDetails;
+          const text =
+            details.exception?.description ??
+            details.text ??
+            "Uncaught exception";
+          errors.push(text.slice(0, 500));
+        });
+        on("Runtime.consoleAPICalled", (event) => {
+          if (
+            event.type === "error" ||
+            (opts.warnings && event.type === "warning")
+          ) {
+            const text = event.args
+              .map((arg) =>
+                arg.value !== undefined
+                  ? String(arg.value)
+                  : (arg.description ?? arg.type)
+              )
+              .join(" ");
+            errors.push(
+              `${event.type === "warning" ? "[warn] " : ""}${text}`.slice(
+                0,
+                500
+              )
+            );
+          }
+        });
+        return errors;
+      };
       const click: Click = async (target, opts = {}) => {
+        if (
+          typeof target === "object" &&
+          target !== null &&
+          "x" in target &&
+          "y" in target
+        ) {
+          knownOptions("click", opts, CLICK_POINT_OPTIONS);
+          if (
+            typeof target.x !== "number" ||
+            !Number.isFinite(target.x) ||
+            typeof target.y !== "number" ||
+            !Number.isFinite(target.y)
+          )
+            throw new TypeError(
+              "click({ x, y }) expects finite numeric coordinates"
+            );
+          const pressOpts = opts.human
+            ? { human: true, from: pointer }
+            : undefined;
+          pointer = await pressAt(
+            send,
+            { x: target.x, y: target.y },
+            pressOpts
+          );
+          return;
+        }
         if (typeof target !== "string" && typeof target !== "function")
           throw new TypeError(
-            `click expects a CSS selector string or finder function, got ${typeof target}`
+            `click expects a CSS selector string, { x, y } point, or finder function, got ${typeof target}`
           );
         knownOptions("click", opts, CLICK_OPTIONS);
         const { human, ...pollOpts } = opts;
@@ -1953,6 +2098,8 @@ export async function runProbe<T = unknown>(
         snapshot,
         scroll,
         screenshot,
+        setViewport,
+        captureErrors,
         click,
         fill,
         type: (text, typeOptions) => {
@@ -2060,12 +2207,16 @@ export async function runProbe<T = unknown>(
     try {
       return (await run(context)) as T;
     } catch (error) {
-      if (
-        error instanceof ReferenceError &&
-        /\b(?:document|window|location)\b is not defined/.test(error.message)
-      ) {
-        error.message +=
-          " (probe code runs in Bun, not the browser page — wrap DOM access in evaluate(() => ...))";
+      if (error instanceof ReferenceError) {
+        if (
+          /\b(?:document|window|location)\b is not defined/.test(error.message)
+        ) {
+          error.message +=
+            " (probe code runs in Bun, not the browser page — wrap DOM access in evaluate(() => ...))";
+        } else if (/\bpage\b is not defined/.test(error.message)) {
+          error.message +=
+            " (smart-cdp exposes page helpers at top level: goto(), evaluate(), waitFor(), click(), fill(), snapshot(), scroll(), screenshot(), setViewport() — there is no `page` object)";
+        }
       }
       throw error;
     } finally {
@@ -2118,9 +2269,14 @@ async function main() {
     if (typeof probe !== "function")
       throw new Error("Probe module must default-export a function");
     snippet = probe as Probe;
+  } else if (options.eval !== undefined) {
+    if (!options.eval.trim())
+      throw new Error("--eval requires non-empty probe code");
+    snippet = options.eval;
   } else {
     const code = await Bun.stdin.text();
-    if (!code.trim()) throw new Error("Provide probe code on stdin or --file");
+    if (!code.trim())
+      throw new Error("Provide probe code on stdin, --eval (-e), or --file");
     snippet = code;
   }
   const runOptions =

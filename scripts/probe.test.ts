@@ -149,10 +149,10 @@ test("validates attachment boundaries and DevToolsActivePort", () => {
   ])
     expect(() => parseOptions(args)).not.toThrow();
   expect(() => parseOptions(["--url", "https://example.com"])).toThrow(
-    /Unknown option '--url'.*stdin or --file/
+    /Unknown option '--url'.*stdin, --eval \(-e\), or --file/
   );
   expect(() => parseOptions(["https://example.com"])).toThrow(
-    /Unexpected argument.*stdin or --file/
+    /Unexpected argument.*stdin, --eval \(-e\), or --file/
   );
   expect(parseOptions(["--port", "9222", "--target", "x"]).target).toBe("x");
   for (const ending of ["", "\n", "\r\n"]) {
@@ -2303,6 +2303,135 @@ test("label-covered inputs, fast-fail page errors, overlay control hints, fn gua
     expect(clean.status, clean.stderr).toBe(0);
     expect(JSON.parse(clean.stdout)).toBe("ready-later");
     expect(clean.stderr).not.toContain("Unanswered CDP commands at shutdown");
+  } finally {
+    await close(server);
+  }
+}, 30000);
+
+test("transcript-grounded helpers: click({x,y}), same-origin iframe click, covered text, setViewport, captureErrors, iframe preview, --eval, and page hint", async () => {
+  const server = await serve((req, res) => {
+    res.setHeader("Content-Type", "text/html");
+    if (req.url === "/frame") {
+      return res.end(
+        `<button id="in-frame" style="position:absolute;left:20px;top:20px;width:120px;height:40px" onclick="window.parent.__frameClicked = event.isTrusted">Frame Button</button>`
+      );
+    }
+    res.end(`<title>Helpers Fixture</title>
+      <button id="coord-btn" style="position:absolute;left:30px;top:30px;width:100px;height:40px" onclick="window.__coordClicked = event.isTrusted">Coord</button>
+      <button id="blocked-btn" style="position:absolute;left:30px;top:100px;width:140px;height:40px">Behind</button>
+      <div class="paywall" style="position:absolute;left:20px;top:95px;width:180px;height:55px;background:#fff">Upgrade to continue</div>
+      <iframe id="child" src="/frame" style="position:absolute;left:40px;top:180px;width:240px;height:120px;border:0"></iframe>
+      <script>
+        window.__coordClicked = false;
+        window.__frameClicked = false;
+        window.triggerErrors = () => {
+          console.error("boom-error");
+          console.warn("soft-warn");
+          setTimeout(() => { throw new Error("uncaught-kaboom"); }, 10);
+        };
+      </script>`);
+  });
+  try {
+    const url = `http://127.0.0.1:${portOf(server)}`;
+    const result = await runProbe(
+      parseOptions(["--once"]),
+      async ({
+        goto,
+        evaluate,
+        waitFor,
+        click,
+        setViewport,
+        captureErrors,
+        sleep,
+      }) => {
+        const message = (e: unknown) => (e as Error).message;
+        const errors = await captureErrors({ warnings: true });
+        await setViewport(900, 620, { deviceScaleFactor: 2 });
+        await goto(url);
+        const vp1 = await evaluate(() => ({
+          w: innerWidth,
+          h: innerHeight,
+          dpr: devicePixelRatio,
+        }));
+        await setViewport({ width: 1120, height: 700 });
+        const vp2 = await evaluate(() => ({
+          w: innerWidth,
+          h: innerHeight,
+        }));
+
+        // Coordinate click with trusted input.
+        const coordRect = await evaluate(() => {
+          const el = document.getElementById("coord-btn");
+          if (!el) throw new Error("missing #coord-btn");
+          const r = el.getBoundingClientRect();
+          return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+        });
+        await click(coordRect);
+
+        // Same-origin iframe click through a finder returning a cross-realm Element.
+        await click(() => {
+          const f = document.getElementById(
+            "child"
+          ) as HTMLIFrameElement | null;
+          return f?.contentDocument?.getElementById("in-frame") ?? null;
+        });
+
+        // Covered element error reports the overlay's visible text too.
+        const coveredErr = await click("#blocked-btn", {
+          timeoutMs: 300,
+        }).catch(message);
+
+        // Wait timeout preview includes iframe count when iframes are present.
+        const iframeTimeoutErr = await waitFor(() => false, {
+          timeoutMs: 250,
+        }).catch(message);
+
+        // Capture console.error, console.warn, and uncaught exception.
+        await evaluate(() => {
+          (window as unknown as { triggerErrors: () => void }).triggerErrors();
+        });
+        await sleep(80);
+
+        const clicked = await evaluate(() => ({
+          coord: (window as unknown as { __coordClicked: boolean })
+            .__coordClicked,
+          frame: (window as unknown as { __frameClicked: boolean })
+            .__frameClicked,
+        }));
+
+        return { vp1, vp2, clicked, coveredErr, iframeTimeoutErr, errors };
+      }
+    );
+
+    expect(result.vp1).toEqual({ w: 900, h: 620, dpr: 2 });
+    expect(result.vp2).toEqual({ w: 1120, h: 700 });
+    expect(result.clicked).toEqual({ coord: true, frame: true });
+    expect(result.coveredErr).toContain(
+      'covered by <div.paywall> "Upgrade to continue"'
+    );
+    expect(result.iframeTimeoutErr).toContain("iframes=1");
+    expect(result.errors.some((e) => e.includes("boom-error"))).toBe(true);
+    expect(result.errors.some((e) => e.includes("[warn] soft-warn"))).toBe(
+      true
+    );
+    expect(result.errors.some((e) => e.includes("uncaught-kaboom"))).toBe(true);
+
+    // CLI -e/--eval, option conflicts, long positional truncation, and `page` hint.
+    expect(() =>
+      parseOptions(["--file", "a.ts", "--eval", "return 1;"])
+    ).toThrow(/Choose either --file or --eval/);
+    expect(() => parseOptions(["--once", "x".repeat(300)])).toThrow(
+      /…'.*--eval \(-e\)/
+    );
+
+    const [evalRun, pageHint] = await Promise.all([
+      cli("", ["--once", "-e", "return 40 + 2;"]),
+      cli("await page.goto('about:blank');", ["--once"]),
+    ]);
+    expect(evalRun.status, evalRun.stderr).toBe(0);
+    expect(JSON.parse(evalRun.stdout)).toBe(42);
+    expect(pageHint.status).toBe(1);
+    expect(pageHint.stderr).toContain("there is no `page` object");
   } finally {
     await close(server);
   }
