@@ -22,12 +22,12 @@ metadata:
 
 Run `<skill-dir>/scripts/probe.ts` directly using this skill's base directory
 path — no shell variable export or `cd` needed, keeping the user's repo as cwd.
-Requires macOS, Bun and Chrome (or Chromium) in `/Applications` (`CHROME_BIN`
-overrides). No install is needed;
+Requires Bun and Chrome (or Chromium; `CHROME_BIN` overrides); `--personal` and
+`--app` require macOS. No install is needed;
 `bun install --cwd "<skill-dir>" --production --ignore-scripts` adds only pinned
 protocol types for `--file` type-checking. Because the probe connects over
-loopback, run it with network or escalated permission in sandboxes that block
-loopback (Codex's default).
+loopback, run it with loopback/network access in sandboxes that block local
+sockets (such as Codex's default sandbox).
 
 ## Running a probe
 

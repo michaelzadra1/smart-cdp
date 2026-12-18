@@ -21,7 +21,8 @@ import type { RelayConfig, RelayState, RelayStatus } from "./relay";
 
 const EXTENSION_DIR = join(import.meta.dir, "../extension");
 const ROOT_SESSION = "smart-cdp-tab";
-const SECRET_PATH = join(EXTENSION_DIR, "secret.json");
+const SECRET_PATH =
+  process.env.SMART_CDP_SECRET_PATH || join(EXTENSION_DIR, "secret.json");
 const ATTACH_TIMEOUT_MS = 20_000;
 
 type Message = {

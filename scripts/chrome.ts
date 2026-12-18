@@ -72,10 +72,19 @@ function downloadsDrained(chrome: Chrome): Promise<void> {
 
 export async function chromeBinary(): Promise<string> {
   if (process.env.CHROME_BIN) return process.env.CHROME_BIN;
-  for (const path of [
-    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-    "/Applications/Chromium.app/Contents/MacOS/Chromium",
-  ]) {
+  const candidates =
+    process.platform === "darwin"
+      ? [
+          "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+          "/Applications/Chromium.app/Contents/MacOS/Chromium",
+        ]
+      : [
+          "/usr/bin/google-chrome",
+          "/usr/bin/google-chrome-stable",
+          "/usr/bin/chromium",
+          "/usr/bin/chromium-browser",
+        ];
+  for (const path of candidates) {
     try {
       await access(path);
       return path;
@@ -84,7 +93,7 @@ export async function chromeBinary(): Promise<string> {
     }
   }
   throw new Error(
-    "Chrome not found in /Applications; set CHROME_BIN to its executable"
+    "Chrome not found in standard locations; set CHROME_BIN to its executable"
   );
 }
 

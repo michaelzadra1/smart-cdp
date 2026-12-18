@@ -155,6 +155,7 @@ function run([pid]) {
 }`;
 
 function keepHidden(pid: number) {
+  if (process.platform !== "darwin") return;
   spawn(
     "osascript",
     ["-l", "JavaScript", "-e", HIDE_WHILE_RUNNING, String(pid)],

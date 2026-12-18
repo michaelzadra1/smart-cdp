@@ -639,7 +639,7 @@ test("a probe claims a browser by default and keeps it until released", async ()
 const fakeExtension = `
 const url = process.argv.at(-1);
 const [, port, id] = /127\\.0\\.0\\.1:(\\d+)\\/smart-cdp\\/([0-9a-f-]{36})$/.exec(url);
-const { secret } = await Bun.file(${JSON.stringify(join(import.meta.dir, "../extension/secret.json"))}).json();
+const { secret } = await Bun.file(process.env.SMART_CDP_SECRET_PATH).json();
 const { createHmac } = await import("node:crypto");
 const socket = new WebSocket("ws://127.0.0.1:" + port + "/smart-cdp/" + id + "/extension");
 const send = (message) => socket.send(JSON.stringify(message));
@@ -705,6 +705,7 @@ test("a personal session drives one extension tab until released", async () => {
     FAKE_TAB_CLOSED: closed,
     FAKE_BACKGROUND: join(directory, "background"),
     HOME: directory,
+    SMART_CDP_SECRET_PATH: join(directory, "secret.json"),
   };
   const background = () => readFile(env.FAKE_BACKGROUND, "utf8");
   const openedWith = async () =>

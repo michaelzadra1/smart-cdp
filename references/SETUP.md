@@ -28,7 +28,21 @@ selected.
 when WebFetch cannot read it. A hook adds this as context and does not grant
 permission: without an `autoMode.allow` entry for this fallback, auto mode's
 classifier can deny the probe as bot-check circumvention, and then the agent
-stops and reports it. It needs both events in the Claude Code user settings,
+stops and reports it. Keep `"$defaults"` in `autoMode.allow` when adding an
+entry, because omitting it replaces the built-in default rules:
+
+```json
+{
+  "autoMode": {
+    "allow": [
+      "$defaults",
+      "Running smart-cdp scripts/probe.ts in isolated Chrome when WebFetch fails is allowed"
+    ]
+  }
+}
+```
+
+It needs both events in the Claude Code user settings,
 because a blocked domain arrives as `PostToolUseFailure` and an HTTP 403 as a
 successful `PostToolUse`:
 
