@@ -26,6 +26,7 @@ test("a profile matches its menu label, its own name or its directory", async ()
         profile: {
           info_cache: {
             Default: { name: "Personal", gaia_given_name: "Alex" },
+            "Profile 2": { name: "Work", gaia_given_name: "Alex" },
             "Profile 3": { name: "Side Projects" },
           },
         },
@@ -37,6 +38,12 @@ test("a profile matches its menu label, its own name or its directory", async ()
     const personal = { directory: "Default", name: "Alex (Personal)" };
     for (const wanted of ["Alex (Personal)", "alex personal", "Personal"])
       expect(await chromeProfile(wanted, userData)).toEqual(personal);
+    await expect(chromeProfile("Alex", userData)).rejects.toThrow(
+      /is ambiguous; matches: "Alex \(Personal\)" \(Default\), "Alex \(Work\)" \(Profile 2\)/
+    );
+    await expect(chromeProfile("Missing", userData)).rejects.toThrow(
+      /has no profile named "Missing"/
+    );
   } finally {
     await rm(userData, { recursive: true, force: true });
   }

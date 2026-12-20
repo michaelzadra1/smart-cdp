@@ -136,12 +136,20 @@ export type SnapshotElement = {
   disabled?: boolean;
 };
 
+/** Visible iframe reported by snapshot() when present on the page. */
+export type SnapshotIframe = {
+  src: string;
+  title?: string;
+  sameOrigin: boolean;
+};
+
 /** Compact page overview returned by snapshot(). */
 export type PageSnapshot = {
   url: string;
   title: string;
   text: string;
   elements: SnapshotElement[];
+  iframes?: SnapshotIframe[];
   truncated?: { text?: boolean; elements?: number };
 };
 
@@ -308,8 +316,11 @@ export function snapshotInPage(
     }
   };
 
+  const isGeneratedId = (id: string) =>
+    /^(?::r|base-ui-|radix-|headlessui-|react-aria-|mui-)/i.test(id);
+
   const uniqueSelector = (el: Element): string => {
-    if (el.id) {
+    if (el.id && !isGeneratedId(el.id)) {
       const idSel = `#${CSS.escape(el.id)}`;
       if (isUnique(idSel, el)) return idSel;
     }
@@ -343,6 +354,12 @@ export function snapshotInPage(
         const sel = `label[for="${escaped}"]`;
         if (isUnique(sel, el)) return sel;
       }
+    }
+    // Prefer a generated id over a brittle structural nth-of-type path when no
+    // semantic attribute uniquely identifies the element.
+    if (el.id) {
+      const idSel = `#${CSS.escape(el.id)}`;
+      if (isUnique(idSel, el)) return idSel;
     }
     const parts: string[] = [];
     let cur: Element | null = el;
@@ -387,12 +404,16 @@ export function snapshotInPage(
     "[role='link']",
     "[role='tab']",
     "[role='menuitem']",
+    "[role='menuitemradio']",
+    "[role='menuitemcheckbox']",
     "[role='option']",
     "[role='checkbox']",
     "[role='radio']",
     "[role='combobox']",
     "[role='textbox']",
     "[role='switch']",
+    "[role='slider']",
+    "[role='treeitem']",
     "[contenteditable='true']",
     "label[for]",
   ].join(",");
@@ -456,6 +477,9 @@ export function snapshotInPage(
       }
     } else {
       if ((el as HTMLButtonElement).disabled) entry.disabled = true;
+      const ariaChecked = el.getAttribute("aria-checked");
+      if (ariaChecked === "true" || ariaChecked === "false")
+        entry.checked = ariaChecked === "true";
       if (tag === "a") {
         const href = el.getAttribute("href");
         if (href) entry.href = href.slice(0, 120);
@@ -473,12 +497,39 @@ export function snapshotInPage(
     elements.push(entry);
   }
 
+  const iframes: SnapshotIframe[] = [];
+  if (scope) {
+    for (const frame of scope.querySelectorAll("iframe")) {
+      if (iframes.length >= 20) break;
+      if (!isVisible(frame)) continue;
+      let sameOrigin = false;
+      try {
+        sameOrigin = Boolean((frame as HTMLIFrameElement).contentDocument);
+      } catch {}
+      const src = (
+        frame.getAttribute("src") ||
+        (frame as HTMLIFrameElement).src ||
+        (frame.hasAttribute("srcdoc") ? "about:srcdoc" : "")
+      ).slice(0, 160);
+      const title = (
+        frame.getAttribute("title") ||
+        frame.getAttribute("aria-label") ||
+        ""
+      )
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, 80);
+      iframes.push({ src, ...(title ? { title } : {}), sameOrigin });
+    }
+  }
+
   const out: PageSnapshot = {
     url: location.href,
     title: document.title,
     text,
     elements,
   };
+  if (iframes.length > 0) out.iframes = iframes;
   if (textTruncated || extraElements > 0) {
     out.truncated = {
       ...(textTruncated ? { text: true } : {}),
@@ -486,6 +537,124 @@ export function snapshotInPage(
     };
   }
   return out;
+}
+
+/**
+ * In page: finds the best visible control matching `pattern` (exact text or
+ * aria-label first, then case-insensitive exact, then substring — or regex).
+ * Searches the top document and any visible same-origin iframes.
+ */
+export function findByTextInPage(
+  pattern: string,
+  isRegex: boolean,
+  flags: string,
+  selector: string | null
+): Element | null {
+  const query =
+    selector ??
+    [
+      "a[href]",
+      "button",
+      "input[type='submit']",
+      "input[type='button']",
+      "[role='button']",
+      "[role='link']",
+      "[role='tab']",
+      "[role='menuitem']",
+      "[role='menuitemradio']",
+      "[role='menuitemcheckbox']",
+      "[role='option']",
+      "[role='checkbox']",
+      "[role='radio']",
+      "[role='switch']",
+      "[role='treeitem']",
+      "summary",
+      "label",
+    ].join(",");
+  const norm = (s: string) => s.replace(/\s+/g, " ").trim();
+  const isVisible = (el: Element) => {
+    const r = el.getBoundingClientRect();
+    if (!r.width || !r.height) return false;
+    const win = el.ownerDocument?.defaultView ?? window;
+    const style = win.getComputedStyle(el);
+    return (
+      style.display !== "none" &&
+      style.visibility !== "hidden" &&
+      style.opacity !== "0"
+    );
+  };
+  const docs: Document[] = [];
+  const collectDocs = (doc: Document) => {
+    docs.push(doc);
+    for (const frame of doc.querySelectorAll("iframe")) {
+      if (!isVisible(frame)) continue;
+      try {
+        const childDoc = (frame as HTMLIFrameElement).contentDocument;
+        if (childDoc && !docs.includes(childDoc)) collectDocs(childDoc);
+      } catch {}
+    }
+  };
+  collectDocs(document);
+
+  const re = isRegex ? new RegExp(pattern, flags) : null;
+  const want = norm(pattern);
+  const wantLower = want.toLowerCase();
+
+  let best: Element | null = null;
+  let bestRank = 9;
+  let bestLen = 0;
+
+  for (const doc of docs) {
+    for (const el of doc.querySelectorAll(query)) {
+      if (!isVisible(el)) continue;
+      const aria = norm(el.getAttribute("aria-label") || "");
+      const text = norm(
+        el.textContent ||
+          (el.tagName === "INPUT" ? (el as HTMLInputElement).value : "") ||
+          ""
+      );
+      let rank = 9;
+      let matchLen = 0;
+      if (re) {
+        if (text && re.test(text)) {
+          rank = 1;
+          matchLen = text.length;
+        } else if (aria && re.test(aria)) {
+          rank = 1;
+          matchLen = aria.length;
+        }
+      } else {
+        if (text === want || aria === want) {
+          rank = 1;
+          matchLen = want.length;
+        } else if (
+          text.toLowerCase() === wantLower ||
+          aria.toLowerCase() === wantLower
+        ) {
+          rank = 2;
+          matchLen = want.length;
+        } else if (
+          wantLower &&
+          (text.toLowerCase().includes(wantLower) ||
+            aria.toLowerCase().includes(wantLower))
+        ) {
+          rank = 3;
+          matchLen = text.toLowerCase().includes(wantLower)
+            ? text.length
+            : aria.length;
+        }
+      }
+      if (
+        rank < 9 &&
+        (!best || rank < bestRank || (rank === bestRank && matchLen < bestLen))
+      ) {
+        best = el;
+        bestRank = rank;
+        bestLen = matchLen;
+      }
+    }
+  }
+  return best;
 }
 
 /** In page: compact title + visible text preview for actionable timeout errors. */

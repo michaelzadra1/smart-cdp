@@ -2436,3 +2436,197 @@ test("transcript-grounded helpers: click({x,y}), same-origin iframe click, cover
     await close(server);
   }
 }, 30000);
+
+test("snapshot roles/selectors/iframes, click({text}), download(), and nested sandboxed srcdoc OOPIF recipe", async () => {
+  const binaryPayload = Buffer.from([0x25, 0x50, 0x44, 0x46, 0x2d, 0x00, 0xff]);
+  const server = await serve((req, res) => {
+    if (req.url === "/set-cookie") {
+      res.setHeader("Set-Cookie", "sid=secret-42; Path=/");
+      res.setHeader("Content-Type", "text/html");
+      return res.end("ok");
+    }
+    if (req.url === "/private.pdf") {
+      if (!req.headers.cookie?.includes("sid=secret-42")) {
+        res.statusCode = 403;
+        return res.end("forbidden");
+      }
+      res.setHeader("Content-Type", "application/pdf");
+      return res.end(binaryPayload);
+    }
+    if (req.url === "/missing") {
+      res.statusCode = 404;
+      return res.end("nope");
+    }
+    res.setHeader("Content-Type", "text/html");
+    if (req.url === "/child") {
+      return res.end(
+        `<button style="width:140px;height:36px" onclick="window.parent.__clicks.push('frame:' + event.isTrusted)">Frame Action</button>`
+      );
+    }
+    if (req.url === "/nested-srcdoc") {
+      const inner = `<!doctype html><body><div id="out"></div><script>document.getElementById('out').textContent='sandboxed-hydrated-content';</script></body>`;
+      return res.end(
+        `<iframe sandbox="allow-scripts" srcdoc="${inner.replace(/"/g, "&quot;")}" style="width:300px;height:100px"></iframe>`
+      );
+    }
+    if (req.url === "/plain") {
+      return res.end("<title>Plain</title><p>No iframes here</p>");
+    }
+    res.end(`<title>Snapshot & Click Fixture</title>
+      <script>window.__clicks = [];</script>
+      <button id="base-ui-_r_f_" aria-label="Song version" onclick="window.__clicks.push('ver')">v3</button>
+      <button id="radix-42" onclick="window.__clicks.push('gen')">Only Generated ID</button>
+      <button onclick="window.__clicks.push('long')">Core Chords in Sheet</button>
+      <button onclick="window.__clicks.push('exact')">Sheet</button>
+      <div role="slider" aria-label="Scrubber" style="width:200px;height:20px">0:00</div>
+      <div role="treeitem" style="width:120px;height:20px">Workspace</div>
+      <div role="menu">
+        <div role="menuitemradio" aria-checked="true" onclick="window.__clicks.push('r1')">v3 latest</div>
+        <div role="menuitemradio" aria-checked="false" onclick="window.__clicks.push('r2')">v1 old</div>
+        <div role="menuitemcheckbox" aria-checked="true">Autoplay</div>
+        <div role="menuitem" onclick="window.__clicks.push('del')">Delete item</div>
+      </div>
+      <iframe title="Child Frame" src="/child" style="width:220px;height:80px;border:0"></iframe>`);
+  });
+  const tmpDir = await mkdtemp(join(tmpdir(), "smart-cdp-dl-"));
+  try {
+    const base = `http://127.0.0.1:${portOf(server)}`;
+    const dlPath = join(tmpDir, "nested", "file.pdf");
+    const result = await runProbe(
+      parseOptions(["--once"]),
+      async ({
+        goto,
+        snapshot,
+        click,
+        download,
+        evaluate,
+        cdp,
+        sessionId,
+        sleep,
+      }) => {
+        const message = (e: unknown) => (e as Error).message;
+
+        // 1. Plain page omits iframes property.
+        await goto(`${base}/plain`);
+        const plainSnap = await snapshot();
+
+        // 2. Snapshot ARIA roles, semantic selector priority over generated IDs, and iframe summary.
+        await goto(base);
+        const snap = await snapshot();
+
+        // 3. click({ text }) exact-first preference, scoped regex, and same-origin iframe click.
+        await click({ text: "Sheet" });
+        await click({ text: /delete/i, selector: "[role=menuitem]" });
+        await click({ text: "Frame Action" });
+        const clicks = await evaluate(
+          () => (window as unknown as { __clicks: string[] }).__clicks
+        );
+
+        // 4. click(fn) timeout reports a snippet of fn AND menuitemradio appears in visible controls.
+        const fnTimeoutErr = await click(
+          () => document.querySelector("#never-appears-xyz"),
+          { timeoutMs: 250 }
+        ).catch(message);
+
+        // 5. download() streams authenticated binary bytes using page cookies and errors on 404.
+        await goto(`${base}/set-cookie`);
+        const dl = await download("/private.pdf", dlPath);
+        const dl404 = await download(
+          `${base}/missing`,
+          join(tmpDir, "404.bin")
+        ).catch(message);
+
+        // 6. Nested sandbox="allow-scripts" srcdoc iframe reachable via recursive Target.setAutoAttach.
+        const frames = new Map<string, string>();
+        const attachChildren = (sid: string) =>
+          cdp
+            .send(
+              "Target.setAutoAttach",
+              {
+                autoAttach: true,
+                flatten: true,
+                waitForDebuggerOnStart: false,
+              },
+              sid
+            )
+            .catch(() => {});
+        const onAttach = ({
+          sessionId: sid,
+          targetInfo,
+        }: {
+          sessionId: string;
+          targetInfo: { type: string; url: string };
+        }) => {
+          if (targetInfo.type !== "iframe") return;
+          frames.set(sid, targetInfo.url);
+          void attachChildren(sid);
+        };
+        const onDetach = ({ sessionId: sid }: { sessionId: string }) =>
+          frames.delete(sid);
+        cdp.on("Target.attachedToTarget", onAttach);
+        cdp.on("Target.detachedFromTarget", onDetach);
+        await attachChildren(sessionId);
+        await goto(`${base}/nested-srcdoc`);
+        await sleep(300);
+        const frameTexts: string[] = [];
+        for (const sid of frames.keys()) {
+          const r = (await cdp
+            .send(
+              "Runtime.evaluate",
+              {
+                expression: "document.body?.innerText ?? ''",
+                returnByValue: true,
+              },
+              sid
+            )
+            .catch(() => null)) as { result?: { value?: string } } | null;
+          if (r?.result?.value) frameTexts.push(r.result.value);
+        }
+        cdp.off("Target.attachedToTarget", onAttach);
+        cdp.off("Target.detachedFromTarget", onDetach);
+
+        return { plainSnap, snap, clicks, fnTimeoutErr, dl, dl404, frameTexts };
+      }
+    );
+
+    expect(result.plainSnap.iframes).toBeUndefined();
+    expect(result.snap.iframes).toEqual([
+      { src: "/child", title: "Child Frame", sameOrigin: true },
+    ]);
+    const verBtn = result.snap.elements.find((e) => e.text === "Song version");
+    expect(verBtn?.selector).toBe('button[aria-label="Song version"]');
+    const genBtn = result.snap.elements.find(
+      (e) => e.text === "Only Generated ID"
+    );
+    expect(genBtn?.selector).toBe("#radix-42");
+    const radio1 = result.snap.elements.find(
+      (e) => e.role === "menuitemradio" && e.text === "v3 latest"
+    );
+    const radio2 = result.snap.elements.find(
+      (e) => e.role === "menuitemradio" && e.text === "v1 old"
+    );
+    expect(radio1?.checked).toBe(true);
+    expect(radio2?.checked).toBe(false);
+    expect(
+      result.snap.elements.some((e) => e.role === "menuitemcheckbox")
+    ).toBe(true);
+    expect(result.snap.elements.some((e) => e.role === "slider")).toBe(true);
+    expect(result.snap.elements.some((e) => e.role === "treeitem")).toBe(true);
+
+    expect(result.clicks).toEqual(["exact", "del", "frame:true"]);
+    expect(result.fnTimeoutErr).toContain("#never-appears-xyz");
+    expect(result.fnTimeoutErr).toContain("v3 latest");
+
+    expect(result.dl.status).toBe(200);
+    expect(result.dl.bytes).toBe(binaryPayload.length);
+    expect(Buffer.from(await Bun.file(result.dl.path).arrayBuffer())).toEqual(
+      binaryPayload
+    );
+    expect(result.dl404).toContain("HTTP 404");
+
+    expect(result.frameTexts).toContain("sandboxed-hydrated-content");
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+    await close(server);
+  }
+}, 30000);

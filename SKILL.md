@@ -15,7 +15,7 @@ description: >-
   repository's production runtime or infrastructure.
 metadata:
   author: Michael Zadra
-  version: "6.8.0"
+  version: "6.9.0"
 ---
 
 # Smart CDP
@@ -53,7 +53,7 @@ Default deadline is 120 s (`--timeout-ms`).
 | Context helper | Behavior |
 | --- | --- |
 | `goto(url, { wait, quietMs, timeoutMs, maxInFlight })` | Navigates and waits: `"settle"` (default: parsed DOM + 300 ms quiet, 5 s cap, ignoring SSE/WebSocket/Media/beacons; pass `maxInFlight: 2` on polling/ad-heavy pages), `"dom"` (`DOMContentLoaded`, fast before `waitFor`), `"load"`, or `"none"`. Returns `{ url, status, settled }` |
-| `snapshot({ selector, maxText, maxElements })` | Returns `{ url, title, text, elements }` with clean visible text (3,000 chars; skips `<script>`/`<style>`/`<noscript>`/hidden nodes) and visible interactive controls with verified CSS selectors ready for `click()` (60 max) |
+| `snapshot({ selector, maxText, maxElements })` | Returns `{ url, title, text, elements, iframes? }` with clean visible text (3,000 chars; skips `<script>`/`<style>`/`<noscript>`/hidden nodes), visible interactive controls (including `menuitemradio`/`menuitemcheckbox`/`slider`/`treeitem`) with semantic CSS selectors ready for `click()` (60 max), and any visible `iframes` with `sameOrigin` status |
 | `scroll(deltaY \| "bottom" \| "top" \| { x, y, to, selector })` | Scrolls immediately (`behavior: "instant"`) by a relative pixel delta (`scroll(600)` / `{ y: 600 }`) or to `"top"`/`"bottom"`, returning `{ x, y, width, height, atBottom }`; safe in hidden/background tabs (`withTab`, `--background`) where `mouseWheel` and implicit-return `window.scrollBy()` hang |
 | `evaluate(fn, ...args)` | Runs a self-contained page function with JSON args and returns its JSON value (returning a DOM element throws) |
 | `waitFor(fn, { args, timeoutMs, intervalMs })` | Event-driven on DOM mutations and page events (plus host fallback); returns the first truthy value (`true` if `fn` returns a DOM node), survives redirects/reloads, throws after `timeoutMs` (15 s) with a page preview |
@@ -63,6 +63,7 @@ Default deadline is 120 s (`--timeout-ms`).
 | `sleep(ms)` | Pauses for `ms` milliseconds; use only for deliberate pacing or scroll dwell inside loops, never instead of `waitFor`, `waitForResponse` or `settle` |
 | `click`, `fill`, `type`, `press` | Trusted CDP input; see [Acting on a page](#acting-on-a-page) |
 | `screenshot(path, { fullPage })` | Captures `.png`, `.jpg` or `.webp` (creating parent dirs) and returns its absolute path |
+| `download(url, path, { disableCache })` | Downloads a URL through Chrome's authenticated network stack (with page cookies, bypassing CORS) directly to disk; returns `{ path, status, bytes, headers }` (works in isolated Chrome, `--personal` and `--app`) |
 | `setViewport(w, h, { deviceScaleFactor, mobile })` | Sets viewport metrics via `Emulation.setDeviceMetricsOverride` (also accepts `{ width, height, deviceScaleFactor, mobile }`) |
 | `captureErrors({ warnings })` | Opt-in: enables `Runtime` and returns a live `string[]` of uncaught exceptions and `console.error` calls (plus `console.warn` when `warnings: true`) |
 | `send(method, params)`, `on(event, fn)` | Sends any CDP command to the bound page, or subscribes to a page-scoped CDP event (returns unsubscribe, auto-cleans on exit; `Network` and `Page` are already enabled) |
@@ -126,19 +127,20 @@ probes ([LIFECYCLE.md](references/LIFECYCLE.md#signing-in)).
 ## Acting on a page
 
 ```js
-await click("button[aria-label='Year']"); // CSS selector, { x, y }, or finder fn
-await click((t) => [...document.querySelectorAll("[role=option]")]
-  .find((o) => o.textContent.trim() === t), { args: ["2024"] });
+await click("button[aria-label='Year']"); // CSS selector, { text }, { x, y }, or finder fn
+await click({ text: "Cancel" }); // visible text/aria-label (exact first, then substring; searches same-origin iframes)
+await click({ text: /Delete/i, selector: "[role=menuitem]" }); // scoped text/RegExp match
 await click({ x: 320, y: 240 }); // viewport CSS pixels (canvas, cross-origin iframe)
 await fill("input[name=q]", "ada@example.com"); // clicks, clears (Meta+a + Backspace), types
 await press("Enter"); // named key, US char ("-"), or chord ("Meta+a", "Shift+Tab")
 ```
 
 `click` checks immediately (picking the first visible match for a CSS selector,
-and resolving same-origin iframe elements automatically), then waits
-event-driven up to `timeoutMs` (10 s) until the target is visible, steady and
-uncovered, scrolls it into view (re-centering if behind a sticky bar) and
-presses its center; pass `{ x, y }` to press viewport CSS pixels directly
+matching visible text/aria-label for `{ text, selector? }` including inside
+same-origin iframes, or resolving same-origin iframe elements from a finder fn),
+then waits event-driven up to `timeoutMs` (10 s) until the target is visible,
+steady and uncovered, scrolls it into view (re-centering if behind a sticky bar)
+and presses its center; pass `{ x, y }` to press viewport CSS pixels directly
 (canvases, cross-origin iframes). On timeout it reports missing (with visible
 controls), zero-size or the covering element (with its text/label). `fill(target, text, { fast, human, clear })`
 clicks, clears existing text unless `clear: false`, and types; use `{ fast: true }`
@@ -190,7 +192,10 @@ own Chrome or signed-in profile:
   `--end-session <id>` alone) to close only that tab. Because the extension
   reattaches between probes, keep opening a menu/popover and clicking an item
   inside it in one probe.
-- `cdp` reaches only that tab (no `Browser` or `Target` domain, no `data:` URLs).
+- Browser-level `Browser.*` and `Target.*` (`getTargets`, `createTarget`,
+  `closeTarget`) and `data:` URLs are unavailable; tab-level
+  `send("Target.setAutoAttach", ...)` still works to reach OOPIFs inside that
+  tab ([PROTOCOL.md](references/PROTOCOL.md#targets-and-child-sessions)).
   Passkey prompts are suppressed automatically via an empty virtual authenticator.
 
 Read [LIFECYCLE.md](references/LIFECYCLE.md#your-own-chrome-profile) if the

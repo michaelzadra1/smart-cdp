@@ -154,15 +154,26 @@ export async function chromeProfile(
       matches: [label, name, directory].map(normalize),
     };
   });
-  const found = profiles.find(({ matches }) =>
-    matches.includes(normalize(wanted))
-  );
+  const wantedNorm = normalize(wanted);
+  const found = profiles.find(({ matches }) => matches.includes(wantedNorm));
   if (found) return { directory: found.directory, name: found.name };
+  const wantedWords = wantedNorm ? wantedNorm.split(" ") : [];
+  const partial = wantedWords.length
+    ? profiles.filter(({ matches }) =>
+        matches.some((m) => {
+          const words = m.split(" ");
+          return wantedWords.every((w) => words.includes(w));
+        })
+      )
+    : [];
+  const list = (items: typeof profiles) =>
+    items.map(({ name, directory }) => `"${name}" (${directory})`).join(", ");
+  if (partial.length > 1)
+    throw new Error(
+      `Chrome profile "${wanted}" is ambiguous; matches: ${list(partial)}`
+    );
   throw new Error(
-    `Chrome has no profile named "${wanted}". Its profiles: ` +
-      profiles
-        .map(({ name, directory }) => `"${name}" (${directory})`)
-        .join(", ")
+    `Chrome has no profile named "${wanted}". Its profiles: ${list(profiles)}`
   );
 }
 

@@ -153,6 +153,14 @@ Keep these calls strictly read-only (`conversations.history`,
 `files.info`). Never call write endpoints (`chat.postMessage`, `reactions.add`,
 etc.) from an `--app` probe.
 
+To save a Slack attachment (`file.url_private` from `conversations.history` or
+`files.info`) directly to disk with Slack's session cookies and no CORS errors,
+use `download()`:
+
+```js
+const saved = await download(file.url_private, "/abs/path/attachment.pdf");
+```
+
 ## Limits
 
 - macOS only, and only apps built on Electron. An app that keeps its

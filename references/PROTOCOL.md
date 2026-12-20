@@ -72,7 +72,10 @@ get normalized visible text plus visible interactive controls with verified
 unique CSS selectors ready for `click()`, instead of writing custom DOM dumps.
 
 Headless Chrome has no PDF viewer: a navigation to a PDF downloads it rather
-than rendering it, so fetch a PDF's bytes instead of printing its page.
+than rendering it, so save its bytes directly with `download(url, path)` (which
+streams through `Network.loadNetworkResource` + `IO.read` with the page's
+cookies and bypasses CORS — works for PDFs, images and private attachments in
+isolated Chrome, `--personal` and `--app`).
 
 When an event marks readiness exactly, register it before navigating:
 `Page.loadEventFired` (after `Page.enable`) for a document,
@@ -171,8 +174,47 @@ its events use the `method.childSessionId` event name. A worker has no DOM.
 out-of-process frame. Detach child sessions in finally.
 
 To follow every OOPIF or worker as it appears, call
-`cdp.send("Target.setAutoAttach", { autoAttach: true, flatten: true, waitForDebuggerOnStart: true }, sessionId)`.
-That page-level call does not report popups or new tabs.
+`cdp.send("Target.setAutoAttach", { autoAttach: true, flatten: true, waitForDebuggerOnStart: true }, sessionId)`
+(or `send("Target.setAutoAttach", ...)` on the bound tab — this works in
+`--personal` too, unlike browser-level `Target.getTargets`). That page-level
+call does not report popups or new tabs.
+
+**Nested OOPIFs and `sandbox="allow-scripts"` `srcdoc` iframes:** Chrome puts
+an `<iframe sandbox="allow-scripts" srcdoc="...">` (without
+`allow-same-origin`) into a separate opaque-origin OOPIF target, so
+`Page.getFrameTree` on its parent returns no child frame and `contentDocument`
+is `null`. `Target.setAutoAttach` attaches only one level deep, and `on(...)`
+only listens on the top tab's session. To reach nested OOPIFs (and avoid stale
+`-32001 Session with given id not found` errors when frames navigate), listen
+with `cdp.on("Target.attachedToTarget", ...)`, recursively call
+`Target.setAutoAttach` on each attached iframe session, and remove sessions on
+`Target.detachedFromTarget`:
+
+```js
+const frames = new Map(); // childSessionId -> url
+const attachChildren = (sid) =>
+  cdp.send("Target.setAutoAttach", {
+    autoAttach: true,
+    flatten: true,
+    waitForDebuggerOnStart: false,
+  }, sid).catch(() => {});
+
+const onAttach = ({ sessionId: sid, targetInfo }) => {
+  if (targetInfo.type !== "iframe") return;
+  frames.set(sid, targetInfo.url);
+  void attachChildren(sid);
+};
+const onDetach = ({ sessionId: sid }) => frames.delete(sid);
+cdp.on("Target.attachedToTarget", onAttach);
+cdp.on("Target.detachedFromTarget", onDetach);
+await attachChildren(sessionId);
+// Navigate/wait, then evaluate in each live child session:
+// for (const [sid, url] of frames) {
+//   const r = await cdp.send("Runtime.evaluate", { expression: "document.body?.innerText ?? ''", returnByValue: true }, sid);
+// }
+cdp.off("Target.attachedToTarget", onAttach);
+cdp.off("Target.detachedFromTarget", onDetach);
+```
 
 Auto-attach rules, observed on Chrome 154:
 

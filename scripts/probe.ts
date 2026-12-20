@@ -28,6 +28,7 @@ import {
 import { electronApp } from "./electron";
 import {
   changedInPage,
+  findByTextInPage,
   inPageCall,
   type PageSnapshot,
   pagePreviewInPage,
@@ -85,10 +86,18 @@ export type WaitFor = <A extends unknown[], R>(
 
 type ClickOptions<A> = PollOptions<A> & { human?: boolean };
 type ClickPoint = { x: number; y: number };
+type ClickText = { text: string | RegExp; selector?: string };
 
-/** Waits for the element (or takes a viewport { x, y } point), then presses with trusted CDP mouse input. */
+/**
+ * Waits for the element (CSS selector, `{ text, selector? }` matcher, viewport
+ * `{ x, y }` point, or finder function), then presses with trusted CDP mouse input.
+ */
 export type Click = <A extends unknown[]>(
-  target: string | ClickPoint | ((...args: A) => Element | null | undefined),
+  target:
+    | string
+    | ClickPoint
+    | ClickText
+    | ((...args: A) => Element | null | undefined),
   options?: ClickOptions<A>
 ) => Promise<void>;
 
@@ -196,6 +205,26 @@ export type Screenshot = (
   options?: { fullPage?: boolean }
 ) => Promise<string>;
 
+export type DownloadOptions = { disableCache?: boolean };
+
+export type DownloadResult = {
+  path: string;
+  status: number;
+  bytes: number;
+  headers: Record<string, string>;
+};
+
+/**
+ * Downloads a URL through the browser's authenticated network stack (with page
+ * cookies, bypassing CORS) directly to a local file; works in isolated Chrome,
+ * --personal, and read-only --app sessions.
+ */
+export type Download = (
+  url: string,
+  path: string,
+  options?: DownloadOptions
+) => Promise<DownloadResult>;
+
 type ViewportOptions = {
   deviceScaleFactor?: number;
   mobile?: boolean;
@@ -228,6 +257,7 @@ export type PageContext = {
   snapshot: Snapshot;
   scroll: Scroll;
   screenshot: Screenshot;
+  download: Download;
   setViewport: SetViewport;
   captureErrors: CaptureErrors;
   click: Click;
@@ -255,7 +285,10 @@ const SESSION_IDLE_MS = 30 * 60 * 1000;
 
 const POLL_OPTIONS = ["args", "timeoutMs", "intervalMs"];
 const CLICK_OPTIONS = ["args", "timeoutMs", "intervalMs", "human"];
+const CLICK_TEXT_OPTIONS = ["timeoutMs", "intervalMs", "human"];
+const CLICK_TEXT_TARGET_KEYS = ["text", "selector"];
 const CLICK_POINT_OPTIONS = ["human"];
+const DOWNLOAD_OPTIONS = ["disableCache"];
 const SETTLE_OPTIONS = ["quietMs", "timeoutMs", "maxInFlight"];
 const GOTO_OPTIONS = ["wait", "quietMs", "timeoutMs", "maxInFlight"];
 const GOTO_WAITS = new Set<GotoWait>(["settle", "dom", "load", "none"]);
@@ -334,7 +367,8 @@ const usage = `Usage: bun <skill>/scripts/probe.ts [options] < probe.js
 By default a probe claims a new isolated Chrome, prints its ID, and leaves it
 open: pass --session <id> to continue and --end-session <id> when done.
 A --personal browser is a tab the extension drives; --end-session closes only
-that tab, and cdp reaches only that tab (no Browser or Target domain).
+that tab, and browser-level Browser/Target commands are unavailable (tab-level
+send("Target.setAutoAttach", ...) still reaches OOPIFs inside that tab).
 An --app session binds the app's main window; it refuses input, navigation and
 request interception, and --end-session quits the copy and deletes its profile.
 Attachment goes through a per-browser relay that keeps one approved connection
@@ -343,9 +377,9 @@ CHROME_BIN overrides executable discovery. Requires Bun and Chrome (--personal a
 stdin and --eval take an async JavaScript function body. --file paths resolve from your cwd;
 type a --file probe with the ProbeContext type exported by probe.ts.
 Context: { cdp, send, on, sessionId, targetId, evaluate, goto, settle, waitFor,
-  waitForResponse, snapshot, scroll, screenshot, setViewport, captureErrors,
-  click, fill, type, press, withTab, sleep, clickRecaptchaCheckbox,
-  clickTurnstileCheckbox, holdPressAndHoldButton }
+  waitForResponse, snapshot, scroll, screenshot, download, setViewport,
+  captureErrors, click, fill, type, press, withTab, sleep,
+  clickRecaptchaCheckbox, clickTurnstileCheckbox, holdPressAndHoldButton }
 send(method, params) addresses the bound page. on(event, fn) subscribes to a
   page-scoped CDP event (returns unsubscribe; cleans up on exit; Network and Page
   are already enabled). cdp is the browser-level CDP client.
@@ -1871,6 +1905,75 @@ export async function runProbe<T = unknown>(
         await writeFile(file, Buffer.from(data, "base64"));
         return file;
       };
+      const download: Download = async (url, path, opts = {}) => {
+        if (typeof url !== "string" || !url.trim())
+          throw new TypeError("download expects a non-empty URL string");
+        if (typeof path !== "string" || !path.trim())
+          throw new TypeError("download expects a non-empty file path");
+        knownOptions("download", opts, DOWNLOAD_OPTIONS);
+        let resolvedUrl = url;
+        if (!/^[a-z][a-z0-9+.-]*:/i.test(url)) {
+          const base = await evaluateValue(() => location.href, []).catch(
+            pageUrl
+          );
+          resolvedUrl = new URL(url, base).href;
+        }
+        const { frameTree } = await send("Page.getFrameTree");
+        const { resource } = await send("Network.loadNetworkResource", {
+          frameId: frameTree.frame.id,
+          url: resolvedUrl,
+          options: {
+            disableCache: opts.disableCache ?? false,
+            includeCredentials: true,
+          },
+        });
+        const stream = resource.stream;
+        try {
+          if (!resource.success) {
+            const detail = [
+              resource.httpStatusCode ? `HTTP ${resource.httpStatusCode}` : "",
+              resource.netErrorName ?? "",
+            ]
+              .filter(Boolean)
+              .join(" ");
+            throw new Error(
+              `download ${resolvedUrl} failed${detail ? `: ${detail}` : ""}`
+            );
+          }
+          if (resource.httpStatusCode && resource.httpStatusCode >= 400) {
+            throw new Error(
+              `download ${resolvedUrl} failed: HTTP ${resource.httpStatusCode}`
+            );
+          }
+          const chunks: Buffer[] = [];
+          if (stream) {
+            for (;;) {
+              const part = await send("IO.read", { handle: stream });
+              if (part.data) {
+                chunks.push(
+                  part.base64Encoded
+                    ? Buffer.from(part.data, "base64")
+                    : Buffer.from(part.data, "utf8")
+                );
+              }
+              if (part.eof) break;
+            }
+          }
+          const buf = Buffer.concat(chunks);
+          const file = resolve(path);
+          await mkdir(dirname(file), { recursive: true });
+          await writeFile(file, buf);
+          return {
+            path: file,
+            status: resource.httpStatusCode ?? 200,
+            bytes: buf.length,
+            headers: (resource.headers ?? {}) as Record<string, string>,
+          };
+        } finally {
+          if (stream)
+            await send("IO.close", { handle: stream }).catch(() => {});
+        }
+      };
       const setViewport: SetViewport = async (
         first: number | ({ width: number; height: number } & ViewportOptions),
         second?: number,
@@ -1951,6 +2054,10 @@ export async function runProbe<T = unknown>(
           "x" in target &&
           "y" in target
         ) {
+          if ("text" in target)
+            throw new TypeError(
+              "click target cannot combine { x, y } coordinates with { text }"
+            );
           knownOptions("click", opts, CLICK_POINT_OPTIONS);
           if (
             typeof target.x !== "number" ||
@@ -1971,27 +2078,65 @@ export async function runProbe<T = unknown>(
           );
           return;
         }
-        if (typeof target !== "string" && typeof target !== "function")
+        const isTextTarget =
+          typeof target === "object" && target !== null && "text" in target;
+        if (
+          typeof target !== "string" &&
+          typeof target !== "function" &&
+          !isTextTarget
+        )
           throw new TypeError(
-            `click expects a CSS selector string, { x, y } point, or finder function, got ${typeof target}`
+            `click expects a CSS selector string, { text, selector? }, { x, y } point, or finder function, got ${typeof target}`
           );
-        knownOptions("click", opts, CLICK_OPTIONS);
-        const { human, ...pollOpts } = opts;
-        const [find, args, label] =
-          typeof target === "string"
-            ? [
-                (selector: string) => {
-                  const all = document.querySelectorAll(selector);
-                  for (const el of all) {
-                    const r = el.getBoundingClientRect();
-                    if (r.width > 0 && r.height > 0) return el;
-                  }
-                  return all[0] ?? null;
-                },
-                [target],
-                target,
-              ]
-            : [target, pollOpts.args ?? [], "the element"];
+        let find: (...args: unknown[]) => unknown;
+        let args: unknown[];
+        let label: string;
+        let human: boolean | undefined;
+        let pollOpts: PollOptions<unknown[]>;
+        if (isTextTarget) {
+          knownOptions("click target", target, CLICK_TEXT_TARGET_KEYS);
+          knownOptions("click", opts, CLICK_TEXT_OPTIONS);
+          ({ human, ...pollOpts } = opts);
+          const { text, selector } = target as ClickText;
+          const isRegex = text instanceof RegExp;
+          if (!isRegex && (typeof text !== "string" || !text.trim()))
+            throw new TypeError(
+              "click({ text }) expects a non-empty string or RegExp"
+            );
+          if (selector !== undefined && typeof selector !== "string")
+            throw new TypeError("click({ selector }) expects a string");
+          find = findByTextInPage as (...args: unknown[]) => unknown;
+          args = isRegex
+            ? [text.source, true, text.flags, selector ?? null]
+            : [text, false, "", selector ?? null];
+          const textDesc = isRegex ? String(text) : JSON.stringify(text);
+          label = selector
+            ? `{ text: ${textDesc}, selector: ${JSON.stringify(selector)} }`
+            : `{ text: ${textDesc} }`;
+        } else {
+          knownOptions("click", opts, CLICK_OPTIONS);
+          ({ human, ...pollOpts } = opts);
+          if (typeof target === "string") {
+            find = ((selector: string) => {
+              const all = document.querySelectorAll(selector);
+              for (const el of all) {
+                const r = el.getBoundingClientRect();
+                if (r.width > 0 && r.height > 0) return el;
+              }
+              return all[0] ?? null;
+            }) as (...args: unknown[]) => unknown;
+            args = [target];
+            label = target;
+          } else {
+            find = target as (...args: unknown[]) => unknown;
+            args = pollOpts.args ?? [];
+            const fnPreview = target.toString().replace(/\s+/g, " ").trim();
+            label =
+              fnPreview.length > 60
+                ? `${fnPreview.slice(0, 60)}…`
+                : fnPreview || "the element";
+          }
+        }
         const checkPoint = () =>
           evaluateOnce(
             inPageCall(
@@ -2098,6 +2243,7 @@ export async function runProbe<T = unknown>(
         snapshot,
         scroll,
         screenshot,
+        download,
         setViewport,
         captureErrors,
         click,
