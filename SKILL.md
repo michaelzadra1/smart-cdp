@@ -123,6 +123,12 @@ probes ([LIFECYCLE.md](references/LIFECYCLE.md#signing-in)).
 - **Return only what you will reason with**: matched fields, counts, or a text
   slice. Write large captures to a file (`await Bun.write(path, data)`) and
   return the path and counts.
+- **Always give the user a URL for every item you present.** Whenever the answer
+  lists things found on the web (products, listings, articles, search results),
+  capture each item's page URL in the probe and put its full `https://` URL in
+  the same table row or bullet, so the user can open it in their browser. Use the
+  item's own page, not a search or category page, and never a guessed URL; if an
+  item has none, say so.
 
 ## Acting on a page
 
