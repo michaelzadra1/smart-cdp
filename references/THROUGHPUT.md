@@ -484,6 +484,10 @@ Read the limit with Node, which needs no admission:
 
 ## Measure a speed change
 
+Use this section when the user asks for a speed change, or when a rate will run
+repeatedly or unattended. For a one-off pull, find a safe rate once
+([scheduler](#fan-out-with-a-capped-jittered-scheduler)), run the job, and stop.
+
 - Interleave control and treatment (C, T, C, T): two samples per arm, more
   only when they overlap. Discard or repeat the first pass after a capture: it
   pays cold connection setup and flatters whatever ran first.

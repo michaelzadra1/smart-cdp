@@ -16,7 +16,7 @@ reaches another repo.
 
 ## Verify
 
-Run `bun test "$SMART_CDP_SKILL"` for the offline checks and the real local
+Run `bun test "<skill-dir>"` for the offline checks and the real local
 Chrome smoke test. The tests serve their own pages and make no external
 requests. Also check discovery through the host's skill listing from the
 intended repo: a readable SKILL.md alone is not proof that `$smart-cdp` can be

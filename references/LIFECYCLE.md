@@ -113,7 +113,7 @@ The extension is needed only for `--personal`. The first `--personal` claim
 in a profile fails after 20 seconds if it isn't loaded there, and the error
 says how to load it. Ask the user to do this once in each profile they want
 driven: open `chrome://extensions`, turn on Developer mode, click **Load
-unpacked** and pick `$SMART_CDP_SKILL/extension`. Chrome lets no program do
+unpacked** and pick `<skill-dir>/extension`. Chrome lets no program do
 this. In a `--personal` probe, `cdp` reaches only that tab: there is no
 `Browser` or `Target` domain, so popups and other tabs are out of reach. Its
 passkey requests fail at once, so the profile's own passkey sheet never covers
@@ -176,7 +176,7 @@ debugging port.
 Select one endpoint and the exact target ID supplied by its owner:
 
 ```bash
-bun "$SMART_CDP_SKILL/scripts/probe.ts" \
+bun "<skill-dir>/scripts/probe.ts" \
   --ws-url 'ws://127.0.0.1:PORT/devtools/browser/ID' --target TARGET_ID < probe.js
 ```
 

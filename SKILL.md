@@ -62,7 +62,7 @@ Default deadline is 120 s (`--timeout-ms`).
 | `withTab(async (tab) => ...)` | Opens a background tab in the same Chrome with the full page helper set (`goto`, `waitFor`, `waitForResponse`, `snapshot`, `evaluate`, `on`, `click`, `fill`, ...) and closes it in `finally`; ideal for reading 3–8 URLs across distinct origins in parallel (catch errors per tab so one failure does not drop the rest). Unavailable in `--personal` |
 | `sleep(ms)` | Pauses for `ms` milliseconds; use only for deliberate pacing or scroll dwell inside loops, never instead of `waitFor`, `waitForResponse` or `settle` |
 | `click`, `fill`, `type`, `press` | Trusted CDP input; see [Acting on a page](#acting-on-a-page) |
-| `screenshot(path, { fullPage })` | Captures `.png`, `.jpg` or `.webp` (creating parent dirs) and returns its absolute path |
+| `screenshot(path, { fullPage })` | Captures `.png`, `.jpg` or `.webp` (creating parent dirs) and returns its absolute path. The image is in device pixels (2× on Retina): before `click({ x, y })`, divide image coordinates by image width ÷ `innerWidth` |
 | `download(url, path, { disableCache })` | Downloads a URL through Chrome's authenticated network stack (with page cookies, bypassing CORS) directly to disk; returns `{ path, status, bytes, headers }` (works in isolated Chrome, `--personal` and `--app`) |
 | `setViewport(w, h, { deviceScaleFactor, mobile })` | Sets viewport metrics via `Emulation.setDeviceMetricsOverride` (also accepts `{ width, height, deviceScaleFactor, mobile }`) |
 | `captureErrors({ warnings })` | Opt-in: enables `Runtime` and returns a live `string[]` of uncaught exceptions and `console.error` calls (plus `console.warn` when `warnings: true`) |
