@@ -1,6 +1,5 @@
-import { setTimeout as delay } from "node:timers/promises";
 import type ProtocolApi from "devtools-protocol/types/protocol";
-import { forceFrame } from "./input";
+import { forceFrame, pause } from "./input";
 import type { Send } from "./probe";
 
 type DomNode = ProtocolApi.DOM.Node;
@@ -30,20 +29,23 @@ const BUTTON_MIN_WIDTH = 100;
 const MAX_HOLD_MS = 12_000;
 const SETTLE_MS = 15_000;
 
-const pause = (min: number, spread: number) =>
-  delay(min + Math.random() * spread);
+const attr = ({ attributes = [] }: DomNode, name: string) => {
+  const at = attributes.indexOf(name);
+  return at >= 0 ? (attributes[at + 1] ?? "") : "";
+};
+
+/** A node's box model; undefined when it has none, as a hidden one or a decoy. */
+const boxOf = (send: Send, nodeId: number) =>
+  send("DOM.getBoxModel", { nodeId }).then(
+    ({ model }) => model,
+    () => undefined
+  );
 
 /** Every iframe whose title matches, however deep in shadow roots. */
 function framesTitled(root: DomNode, titlePart: string): DomNode[] {
   const frames: DomNode[] = [];
   const walk = (node: DomNode) => {
-    const attrs = node.attributes ?? [];
-    const titleAt = attrs.indexOf("title");
-    if (
-      node.nodeName === "IFRAME" &&
-      titleAt >= 0 &&
-      attrs[titleAt + 1]?.includes(titlePart)
-    )
+    if (node.nodeName === "IFRAME" && attr(node, "title").includes(titlePart))
       frames.push(node);
     for (const child of node.children ?? []) walk(child);
     for (const shadow of node.shadowRoots ?? []) walk(shadow);
@@ -61,11 +63,7 @@ type LiveChallenge = {
 async function liveChallenge(send: Send): Promise<LiveChallenge | null> {
   const { root } = await send("DOM.getDocument", { depth: -1, pierce: true });
   for (const frame of framesTitled(root, FRAME_TITLE)) {
-    try {
-      await send("DOM.getBoxModel", { nodeId: frame.nodeId });
-    } catch {
-      continue; // a display:none decoy has no box
-    }
+    if (!(await boxOf(send, frame.nodeId))) continue;
     const { node } = await send("DOM.describeNode", { nodeId: frame.nodeId });
     const doc = node.contentDocument;
     if (!doc) continue;
@@ -75,13 +73,9 @@ async function liveChallenge(send: Send): Promise<LiveChallenge | null> {
     });
     let best: { nodeId: number; width: number } | null = null;
     for (const nodeId of nodeIds) {
-      try {
-        const { model } = await send("DOM.getBoxModel", { nodeId });
-        if (model.width >= BUTTON_MIN_WIDTH && model.width > (best?.width ?? 0))
-          best = { nodeId, width: model.width };
-      } catch {
-        // A hidden candidate has no box.
-      }
+      const width = (await boxOf(send, nodeId))?.width ?? 0;
+      if (width >= BUTTON_MIN_WIDTH && width > (best?.width ?? 0))
+        best = { nodeId, width };
     }
     if (best) return { frameId: frame.nodeId, buttonId: best.nodeId };
   }
@@ -99,28 +93,20 @@ async function challengeState(send: Send): Promise<ChallengeState> {
   } catch {
     return "holding"; // a mid-navigation read says nothing; keep holding
   }
-  let live: DomNode | null = null;
-  for (const frame of framesTitled(root, FRAME_TITLE)) {
-    try {
-      await send("DOM.getBoxModel", { nodeId: frame.nodeId });
+  let live: DomNode | undefined;
+  for (const frame of framesTitled(root, FRAME_TITLE))
+    if (await boxOf(send, frame.nodeId)) {
       live = frame;
       break;
-    } catch {
-      // decoy
     }
-  }
   if (!live) return "gone";
   let state: ChallengeState = "holding";
   const walk = (node: DomNode) => {
-    const attrs = node.attributes ?? [];
-    const attr = (name: string) => {
-      const at = attrs.indexOf(name);
-      return at >= 0 ? (attrs[at + 1] ?? "") : "";
-    };
     const text = (n: DomNode): string =>
       (n.children ?? []).map((c) => c.nodeValue ?? text(c)).join(" ");
-    if (attr("id") === "checkmark" && attr("class").trim()) state = "completed";
-    if (attr("aria-live") || attr("role") === "alert") {
+    if (attr(node, "id") === "checkmark" && attr(node, "class").trim())
+      state = "completed";
+    if (attr(node, "aria-live") || attr(node, "role") === "alert") {
       const said = text(node);
       if (/completed/i.test(said)) state = "completed";
       else if (/failed|try again|went wrong/i.test(said)) state = "failed";

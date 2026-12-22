@@ -1,10 +1,7 @@
-import { spawn } from "node:child_process";
-import { createHash, randomBytes } from "node:crypto";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, extname, join, resolve } from "node:path";
+import { extname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import type ProtocolMappingApi from "devtools-protocol/types/protocol-mapping";
 import {
@@ -15,15 +12,16 @@ import {
   connect,
 } from "./cdp";
 import {
-  type Chrome,
   type ChromeProfile,
   chromeProfile,
   DEFAULT_PROFILE,
+  type LaunchedChrome,
   launchChrome,
   normalize,
   profileDownloads,
   stopChrome,
   trackDownload,
+  within,
 } from "./chrome";
 import { electronApp } from "./electron";
 import {
@@ -86,6 +84,8 @@ export type WaitFor = <A extends unknown[], R>(
 
 type ClickOptions<A> = PollOptions<A> & { human?: boolean };
 type ClickPoint = { x: number; y: number };
+/** A page function that finds an element, as clickPointInPage calls it. */
+type Finder = (...args: unknown[]) => unknown;
 type ClickText = { text: string | RegExp; selector?: string };
 
 /**
@@ -426,30 +426,9 @@ Returns JSON on stdout. Lifecycle diagnostics go to stderr.
 
 type ProbeOptions = ReturnType<typeof parseOptions>;
 
-export function parseOptions(args: string[]) {
-  let values: {
-    eval?: string;
-    file?: string;
-    headless?: boolean;
-    profile?: string;
-    session?: string;
-    "idle-ms"?: string;
-    "end-session"?: string;
-    release?: boolean;
-    once?: boolean;
-    personal?: boolean;
-    "personal-profile"?: string;
-    background?: boolean;
-    app?: string;
-    "timeout-ms": string;
-    "ws-url"?: string;
-    port?: string;
-    "active-port-file"?: string;
-    target?: string;
-    help?: boolean;
-  };
+function readArgs(args: string[]) {
   try {
-    ({ values } = parseArgs({
+    return parseArgs({
       args,
       options: {
         eval: { type: "string", short: "e" },
@@ -472,7 +451,7 @@ export function parseOptions(args: string[]) {
         target: { type: "string" },
         help: { type: "boolean" },
       },
-    }));
+    }).values;
   } catch (error) {
     const err = error as NodeJS.ErrnoException;
     if (
@@ -489,6 +468,10 @@ export function parseOptions(args: string[]) {
     }
     throw error;
   }
+}
+
+export function parseOptions(args: string[]) {
+  const values = readArgs(args);
   if (values.file !== undefined && values.eval !== undefined) {
     throw new Error("Choose either --file or --eval, not both");
   }
@@ -593,7 +576,7 @@ export function activePortEndpoint(contents: string) {
 const statePath = (kind: string, key: string) =>
   join(
     tmpdir(),
-    `smart-cdp-${kind}-${createHash("sha256").update(key).digest("hex").slice(0, 16)}.json`
+    `smart-cdp-${kind}-${new Bun.CryptoHasher("sha256").update(key).digest("hex").slice(0, 16)}.json`
   );
 export const relayStatePath = (endpoint: string) =>
   statePath("relay", endpoint);
@@ -611,9 +594,9 @@ async function personalProfile(
   const profile =
     wanted !== undefined
       ? await chromeProfile(wanted)
-      : await readFile(path, "utf8")
-          .then((text) => JSON.parse(text) as ChromeProfile)
-          .catch(() => DEFAULT_PROFILE);
+      : ((await Bun.file(path)
+          .json()
+          .catch(() => DEFAULT_PROFILE)) as ChromeProfile);
   if (persist) await writeFile(path, JSON.stringify(profile), { mode: 0o600 });
   return profile;
 }
@@ -637,9 +620,9 @@ export async function waitForExit(pid: number | undefined, ms: number) {
   return true;
 }
 
-const readState = (path: string) =>
-  readFile(path, "utf8")
-    .then((text) => JSON.parse(text) as RelayState)
+const readState = (path: string): Promise<RelayState | undefined> =>
+  Bun.file(path)
+    .json()
     .catch(() => undefined);
 
 const liveState = async (path: string) => {
@@ -652,35 +635,32 @@ const liveState = async (path: string) => {
 async function startRelay(
   path: string,
   config: RelayConfig,
-  onSpawn?: (pid: number | undefined) => void
+  onSpawn?: (pid: number) => void
 ): Promise<RelayState> {
   const host = config.personal ? "personal.ts" : "relay.ts";
-  const relay = spawn(
-    process.execPath,
-    [join(import.meta.dir, host), path, JSON.stringify(config)],
-    { detached: true, stdio: ["ignore", "ignore", "ignore", "ipc"] }
+  const { promise, resolve, reject } = Promise.withResolvers<RelayState>();
+  const relay = Bun.spawn(
+    [
+      process.execPath,
+      join(import.meta.dir, host),
+      path,
+      JSON.stringify(config),
+    ],
+    {
+      detached: true,
+      stdio: ["ignore", "ignore", "ignore"],
+      ipc({ state, error, ...details }) {
+        if (state) resolve(state);
+        else reject(Object.assign(new Error(error), details));
+      },
+      onExit: () => reject(new Error("Relay exited before it was ready")),
+    }
   );
   onSpawn?.(relay.pid);
   try {
-    return await new Promise((resolveState, reject) => {
-      relay.once("message", (reply) => {
-        const { state, error, code, syscall } = reply as {
-          state?: RelayState;
-          error?: string;
-          code?: string;
-          syscall?: string;
-        };
-        if (state) resolveState(state);
-        else reject(Object.assign(new Error(error), { code, syscall }));
-      });
-      relay.once("error", reject);
-      relay.once("exit", () =>
-        reject(new Error("Relay exited before it was ready"))
-      );
-    });
+    return await promise;
   } finally {
-    relay.removeAllListeners();
-    if (relay.connected) relay.disconnect();
+    relay.disconnect();
     relay.unref();
   }
 }
@@ -712,7 +692,7 @@ async function relayStatus(url: string): Promise<RelayStatus | undefined> {
 // An unused ID under which to claim a new browser.
 async function claimName() {
   for (;;) {
-    const name = `b-${randomBytes(3).toString("hex")}`;
+    const name = `b-${crypto.randomUUID().slice(0, 6)}`;
     if (!(await readState(sessionStatePath(name)))) return name;
   }
 }
@@ -853,10 +833,10 @@ async function closeOrphan(name: string, state: RelayState) {
       processInfo.find((p) => p.type === "browser")?.id !== state.chromePid
     )
       return;
-    await Promise.race([
+    await within(
       browser.Browser.close().catch(() => {}),
-      delay(3000, undefined, { ref: false }),
-    ]);
+      3000
+    );
     if (!(await waitForExit(state.chromePid, 5000)))
       process.kill(state.chromePid, "SIGKILL");
     await removeProfile();
@@ -914,6 +894,24 @@ async function endSession(name: string) {
   throw new Error(`Session ${name} is still closing (host pid=${state.pid})`);
 }
 
+const attach = async (cdp: CdpClient, targetId: string) => ({
+  targetId,
+  ...(await cdp.Target.attachToTarget({ targetId, flatten: true })),
+});
+
+/** A background tab that withTab opened. */
+type OpenTab = { targetId: string; sessionId?: string; dispose?: () => void };
+
+async function closeTab(
+  cdp: CdpClient,
+  { targetId, sessionId, dispose }: OpenTab
+) {
+  dispose?.();
+  if (sessionId)
+    await cdp.Target.detachFromTarget({ sessionId }).catch(() => {});
+  await cdp.Target.closeTarget({ targetId }).catch(() => {});
+}
+
 const AsyncFunction = (async () => {}).constructor as new (
   ...args: string[]
 ) => Probe;
@@ -932,7 +930,7 @@ export async function runProbe<T = unknown>(
   options: ProbeOptions,
   snippet: string | Probe<T>
 ): Promise<T> {
-  let chrome: Chrome | undefined;
+  let chrome: LaunchedChrome | undefined;
   let session: RelayState | undefined;
   let cdp: CdpClient | undefined;
   let cleaning: Promise<void> | undefined;
@@ -940,12 +938,8 @@ export async function runProbe<T = unknown>(
   // A launch still waiting for Chrome's endpoint when the probe stops (a
   // timeout under load) must stop the Chrome it spawned, not orphan it.
   const launchAbort = new AbortController();
-  let launching: Promise<Chrome> | undefined;
-  const openTabs = new Set<{
-    targetId: string;
-    sessionId?: string;
-    dispose?: () => void;
-  }>();
+  let launching: Promise<LaunchedChrome> | undefined;
+  const openTabs = new Set<OpenTab>();
   // A launched Chrome stops with the probe; a session's Chrome and tab stay,
   // but any child tabs opened by withTab are closed so timeouts never leak them.
   const cleanup = () => {
@@ -966,21 +960,10 @@ export async function runProbe<T = unknown>(
       if (client && openTabs.size) {
         const tabs = [...openTabs];
         openTabs.clear();
-        await Promise.race([
-          Promise.all(
-            tabs.map(async (tab) => {
-              tab.dispose?.();
-              if (tab.sessionId)
-                await client.Target.detachFromTarget({
-                  sessionId: tab.sessionId,
-                }).catch(() => {});
-              await client.Target.closeTarget({
-                targetId: tab.targetId,
-              }).catch(() => {});
-            })
-          ),
-          delay(2000, undefined, { ref: false }),
-        ]);
+        await within(
+          Promise.all(tabs.map((tab) => closeTab(client, tab))),
+          2000
+        );
       }
       if (chrome)
         await stopChrome(
@@ -1033,7 +1016,7 @@ export async function runProbe<T = unknown>(
     let endpoint = options["ws-url"];
     if (options["active-port-file"])
       endpoint = activePortEndpoint(
-        await readFile(options["active-port-file"], "utf8")
+        await Bun.file(options["active-port-file"]).text()
       );
     if (options.port) endpoint = await browserEndpoint(validPort(options.port));
     if (endpoint) endpoint = await relayEndpoint(validWebSocket(endpoint));
@@ -1045,15 +1028,13 @@ export async function runProbe<T = unknown>(
       launching = launchChrome({
         headless: options.headless,
         profile: options.profile,
-        keepClient: true,
         log: console.warn,
         signal: launchAbort.signal,
       });
       chrome = await launching;
-      endpoint = chrome.endpoint ?? "";
     }
     try {
-      cdp = chrome?.client ?? (await connect(validWebSocket(endpoint)));
+      cdp = chrome?.client ?? (await connect(endpoint ?? ""));
     } catch (error) {
       const status = session && (await relayStatus(session.url));
       if (session && status?.closing)
@@ -1081,16 +1062,12 @@ export async function runProbe<T = unknown>(
     // Without this, a lost browser reads as a hang until the probe deadline.
     void client.closed.then(async () => {
       if (closing) return;
-      if (chrome)
-        await Promise.race([
-          chrome.exited,
-          delay(2000, undefined, { ref: false }),
-        ]);
+      if (chrome) await within(chrome.child.exited, 2000);
       const cause = session
         ? `browser ${session.session} was released or its Chrome quit`
         : !chrome
           ? "the endpoint closed it"
-          : chrome.running()
+          : !chrome.child.killed
             ? "Chrome is still running"
             : `Chrome exited with ${chrome.child.signalCode ?? `code ${chrome.child.exitCode}`}`;
       void stop(
@@ -1103,47 +1080,21 @@ export async function runProbe<T = unknown>(
     // recorded tab to avoid an extra Target.getTargets round trip on every
     // warm probe; fall back to sessionTab only if that tab was closed.
     const personal = session?.personal ? session : undefined;
-    let targetId: string;
-    let sessionId: string;
-    if (personal?.sessionId) {
-      targetId = options.target ?? personal.targetId ?? "";
-      sessionId = personal.sessionId;
-    } else if (options.target) {
-      targetId = options.target;
-      ({ sessionId } = await client.Target.attachToTarget({
-        targetId,
-        flatten: true,
-      }));
-    } else if (session?.targetId) {
-      try {
-        targetId = session.targetId;
-        ({ sessionId } = await client.Target.attachToTarget({
-          targetId,
-          flatten: true,
-        }));
-      } catch {
-        targetId = await sessionTab(client, session.targetId);
-        ({ sessionId } = await client.Target.attachToTarget({
-          targetId,
-          flatten: true,
-        }));
-      }
-    } else if (session) {
-      targetId = await sessionTab(client, session.targetId);
-      ({ sessionId } = await client.Target.attachToTarget({
-        targetId,
-        flatten: true,
-      }));
-    } else {
-      ({ targetId } = await client.Target.createTarget({
-        url: "about:blank",
-        background: true,
-      }));
-      ({ sessionId } = await client.Target.attachToTarget({
-        targetId,
-        flatten: true,
-      }));
-    }
+    const recorded = session?.targetId;
+    const { targetId, sessionId } = personal?.sessionId
+      ? {
+          targetId: options.target ?? personal.targetId ?? "",
+          sessionId: personal.sessionId,
+        }
+      : options.target
+        ? await attach(client, options.target)
+        : session
+          ? await attach(client, recorded ?? "").catch(async () =>
+              attach(client, await sessionTab(client, recorded))
+            )
+          : await client.Target.createTarget({ url: "about:blank" }).then(
+              (created) => attach(client, created.targetId)
+            );
     // Builds all page-bound helpers for a target session (both the main tab
     // and any background tab opened with `withTab`). `dispose` cleans up all
     // CDP listeners registered on `client` for that session.
@@ -1171,17 +1122,15 @@ export async function runProbe<T = unknown>(
       // "Leave site?" blocks Page.navigate and every command after it until
       // someone answers, and a real CDP click is enough to arm it. A personal
       // session's host answers for its tab, including while the tab closes.
-      const onDialog = ({ type: dialogType }: { type: string }) => {
-        if (dialogType === "beforeunload")
-          void send("Page.handleJavaScriptDialog", { accept: true }).catch(
-            () => {}
-          );
-      };
-      if (!isPersonal) {
-        client.on(`Page.javascriptDialogOpening.${boundSessionId}`, onDialog);
-      }
+      if (!isPersonal)
+        on("Page.javascriptDialogOpening", ({ type: dialogType }) => {
+          if (dialogType === "beforeunload")
+            void send("Page.handleJavaScriptDialog", { accept: true }).catch(
+              () => {}
+            );
+        });
       const [network] = await Promise.all([
-        trackNetwork(client, send, boundSessionId),
+        trackNetwork(send, on),
         !isPersonal && send("Page.enable"),
         // Background tabs (withTab) have visibilityState === "hidden" and pause
         // requestAnimationFrame, stalling React Suspense / Next.js streaming;
@@ -1240,17 +1189,17 @@ export async function runProbe<T = unknown>(
         const url =
           targetInfos.find((target) => target.targetId === boundTargetId)
             ?.url ??
-          (await Promise.race([
+          (await within(
             evaluate(() => location.href).catch(() => null),
-            delay(2000, null, { ref: false }),
-          ]));
+            2000
+          ));
         return typeof url === "string" ? url : "a closed page";
       };
       const pagePreview = async () => {
-        const preview = (await Promise.race([
+        const preview = (await within(
           evaluateOnce(inPageCall(pagePreviewInPage)).catch(() => null),
-          delay(1000, null, { ref: false }),
-        ])) as { title?: unknown; text?: unknown; iframes?: unknown } | null;
+          1000
+        )) as { title?: unknown; text?: unknown; iframes?: unknown } | null;
         if (!preview || typeof preview.title !== "string") return "";
         const text = typeof preview.text === "string" ? preview.text : "";
         const iframes =
@@ -1265,23 +1214,22 @@ export async function runProbe<T = unknown>(
       };
       const visibleControlsHint = async () => {
         const read = (rootSelector: string | null) =>
-          Promise.race([
+          within(
             evaluateOnce(inPageCall(snapshotInPage, rootSelector, 0, 10)).catch(
-              () => null
+              () => undefined
             ),
-            delay(1000, null, { ref: false }),
-          ]) as Promise<PageSnapshot | null>;
-        const pick = (s: PageSnapshot | null) =>
-          s && Array.isArray(s.elements) && s.elements.length ? s : null;
+            1000
+          ) as Promise<PageSnapshot | undefined>;
+        const pick = (s: PageSnapshot | undefined) =>
+          s?.elements?.length ? s : undefined;
         // Prefer open portaled overlays (menus/listboxes/dialogs) over <main>,
         // since Radix/React portals mount outside <main> while <main> stays populated.
         const snap =
           pick(await read("[role='menu'], [role='listbox']")) ??
           pick(await read("[role='dialog'], [role='alertdialog']")) ??
           pick(await read("main, [role='main']")) ??
-          (await read(null));
-        if (!snap || !Array.isArray(snap.elements) || !snap.elements.length)
-          return "";
+          pick(await read(null));
+        if (!snap) return "";
         const items = snap.elements.map((el) => {
           const label = el.text ?? el.placeholder ?? el.type ?? "";
           return label
@@ -1290,122 +1238,72 @@ export async function runProbe<T = unknown>(
         });
         return `; visible controls: ${items.join(", ")}`;
       };
-      // SyntaxError (e.g. invalid CSS selector) and ReferenceError (unbound host
-      // variable in a serialized page fn) will never recover on DOM mutations.
-      const unrecoverablePageError = (error: Error): Error | undefined => {
+      // The error, if trying again can help; otherwise throws it. A page
+      // exception, often a document still loading, is not a protocol error,
+      // but a SyntaxError (e.g. invalid CSS selector) or ReferenceError (unbound
+      // host variable in a serialized page fn) never recovers on DOM mutations.
+      const retryable = (error: Error): Error => {
+        if (
+          error instanceof ReturnedNodeError ||
+          (error instanceof CdpProtocolError && !navigated.test(error.message))
+        )
+          throw error;
         const firstLine = error.message.split("\n")[0] ?? error.message;
-        if (/^SyntaxError:/.test(firstLine)) {
-          if (/not a valid selector/i.test(firstLine)) {
-            return new Error(
-              `${firstLine} (escape special characters with CSS.escape() or use an attribute selector like [id="..."])`
-            );
-          }
-          return error;
-        }
-        if (/^ReferenceError:/.test(firstLine)) {
-          return new Error(
+        if (/^SyntaxError:/.test(firstLine))
+          throw /not a valid selector/i.test(firstLine)
+            ? new Error(
+                `${firstLine} (escape special characters with CSS.escape() or use an attribute selector like [id="..."])`
+              )
+            : error;
+        if (/^ReferenceError:/.test(firstLine))
+          throw new Error(
             `${firstLine} (page functions cannot close over probe variables — pass them via { args: [...] }; for a page global that loads later, read window.<name>)`
           );
-        }
-        return undefined;
+        return error;
       };
       // Tries from the host with short evaluations until `done` accepts a
       // value: a redirect or reload between tries costs one retry, where one
-      // long in-page wait fails outright. Resolves with that value as `found`,
-      // or at the deadline with the last value or page error.
-      const until = async (
-        attempt: () => Promise<unknown>,
-        timeoutMs: number,
-        intervalMs: number,
-        done: (value: unknown) => boolean,
-        /** Ends it quietly, with undefined: something else answered. */
-        stopped?: AbortSignal,
-        initial?: { delayMs?: number; last?: unknown; lastError?: Error }
-      ) => {
-        const deadline = Date.now() + timeoutMs;
-        const late = Symbol("late");
-        let last: unknown = initial?.last;
-        let lastError: Error | undefined = initial?.lastError;
-        if (initial?.delayMs && initial.delayMs > 0) {
-          const wait = Math.min(
-            initial.delayMs,
-            Math.max(deadline - Date.now(), 0)
-          );
-          if (wait > 0)
-            await delay(wait, undefined, { signal: stopped }).catch(() => {});
-        }
-        for (;;) {
-          if (stopped?.aborted) return undefined;
-          const remaining = Math.max(deadline - Date.now(), 0);
-          if (
-            remaining === 0 &&
-            (last !== undefined || lastError !== undefined)
-          )
-            break;
-          const trying = attempt();
-          trying.catch(() => {});
-          try {
-            const value = await Promise.race([
-              trying,
-              delay(remaining, late, { ref: false }),
-            ]);
-            if (value === late) break;
-            if (done(value)) return { found: value };
-            last = value;
-            lastError = undefined;
-          } catch (error) {
-            const failure = error as Error;
-            // A page exception, often a document still loading, is not a
-            // protocol error.
-            if (
-              failure instanceof ReturnedNodeError ||
-              (failure instanceof CdpProtocolError &&
-                !navigated.test(failure.message))
-            )
-              throw failure;
-            const fatal = unrecoverablePageError(failure);
-            if (fatal) throw fatal;
-            lastError = failure;
-          }
-          if (Date.now() >= deadline) break;
-          await delay(intervalMs, undefined, { signal: stopped }).catch(
-            () => {}
-          );
-        }
-        return { last, lastError };
-      };
-      // `until`, for waitFor and click: throws at the deadline, and `explain`
-      // words the last value or page error.
+      // long in-page wait fails outright. Throws at the deadline, where
+      // `explain` words the last value or page error. `stopped` ends it
+      // quietly: the page's own watch answered.
       const poll = async (
         name: string,
         attempt: () => Promise<unknown>,
-        opts: PollOptions<unknown[]>,
-        defaults: { timeoutMs: number; intervalMs: number },
         done: (value: unknown) => boolean,
         explain: (
           last: unknown,
           lastError?: string
         ) => Promise<string> | string,
-        stopped?: AbortSignal,
-        initial?: { delayMs?: number; last?: unknown; lastError?: Error }
+        { timeoutMs, intervalMs }: { timeoutMs: number; intervalMs: number },
+        stopped: AbortSignal,
+        last?: unknown,
+        lastError?: Error
       ) => {
-        const timeoutMs = opts.timeoutMs ?? defaults.timeoutMs;
-        const intervalMs = opts.intervalMs ?? defaults.intervalMs;
-        const result = await until(
-          attempt,
-          timeoutMs,
-          intervalMs,
-          done,
-          stopped,
-          initial
-        );
-        if (!result || "found" in result) return result?.found;
+        const deadline = Date.now() + timeoutMs;
+        const late = Symbol("late");
+        const pause = (ms: number) =>
+          delay(ms, undefined, { signal: stopped }).catch(() => {});
+        // The watch, or click's own first try, covers the first interval.
+        await pause(Math.min(intervalMs, Math.floor(timeoutMs / 2)));
+        for (;;) {
+          if (stopped.aborted) return undefined;
+          const remaining = Math.max(deadline - Date.now(), 0);
+          if (!remaining && (last !== undefined || lastError)) break;
+          try {
+            const value = await within(attempt(), remaining, late);
+            if (value === late) break;
+            if (done(value)) return value;
+            last = value;
+            lastError = undefined;
+          } catch (error) {
+            lastError = retryable(error as Error);
+          }
+          if (Date.now() >= deadline) break;
+          await pause(intervalMs);
+        }
         throw new Error(
           `${name} timed out after ${timeoutMs}ms on ${await pageUrl()}` +
-            (await explain(
-              result.last,
-              result.lastError?.message.split("\n")[0]
-            ))
+            (await explain(last, lastError?.message.split("\n")[0]))
         );
       };
       // Settles with the watch expression's first truthy value from the page,
@@ -1462,311 +1360,178 @@ export async function runProbe<T = unknown>(
       };
       // Answers as the page changes, through watch; the host poll still covers
       // what no event announces, such as script state or a page with scripts off.
+      const watchAndPoll = async (
+        expression: string,
+        polling: (stopped: AbortSignal) => Promise<unknown>,
+        allowNode?: boolean
+      ) => {
+        const ended = new AbortController();
+        const watching = watch(expression, ended.signal, allowNode);
+        const polled = polling(ended.signal);
+        try {
+          return await Promise.race([
+            polled,
+            // Without a watch, the poll alone answers.
+            watching.then((found) =>
+              found ? found.value : new Promise<never>(() => {})
+            ),
+          ]);
+        } finally {
+          ended.abort();
+          await within(Promise.allSettled([watching, polled]), 1000);
+        }
+      };
       const waitFor: WaitFor = async (fn, opts = {}) => {
         if (typeof fn !== "function")
           throw new TypeError(
             `waitFor expects a function (e.g. waitFor(() => ...)), got ${typeof fn}`
           );
         knownOptions("waitFor", opts, POLL_OPTIONS);
-        const args = opts.args ?? ([] as never);
-        const timeoutMs = opts.timeoutMs ?? 15000;
-        const intervalMs = opts.intervalMs ?? 250;
-        const ended = new AbortController();
-        const watching = watch(
+        const {
+          args = [] as never,
+          timeoutMs = 15000,
+          intervalMs = 250,
+        } = opts;
+        return (await watchAndPoll(
           inPageCall(watchInPage, fn, args),
-          ended.signal,
+          (stopped) =>
+            poll(
+              "waitFor",
+              async () => {
+                const res = await evaluateOnce(
+                  inPageCall(returnByValueInPage, fn, args)
+                );
+                return res.node || res.value;
+              },
+              Boolean,
+              (_, error) => (error ? `; last error: ${error}` : pagePreview()),
+              { timeoutMs, intervalMs },
+              stopped
+            ),
           true
-        );
-        // Without a watch, as on a page with scripts off, the poll alone answers.
-        const changed = watching.then((found) =>
-          found ? found.value : new Promise<never>(() => {})
-        );
-        changed.catch(() => {});
-        const polling = poll(
-          "waitFor",
-          async () => {
-            const res = await evaluateOnce(
-              inPageCall(returnByValueInPage, fn, args)
-            );
-            return res.node ? true : res.value;
-          },
-          opts,
-          { timeoutMs: 15000, intervalMs: 250 },
-          Boolean,
-          async (_, error) =>
-            error ? `; last error: ${error}` : await pagePreview(),
-          ended.signal,
-          { delayMs: Math.min(intervalMs, Math.floor(timeoutMs / 2)) }
-        );
-        polling.catch(() => {});
-        try {
-          return (await Promise.race([polling, changed])) as never;
-        } finally {
-          ended.abort();
-          await Promise.race([
-            Promise.allSettled([watching, polling]),
-            delay(1000, undefined, { ref: false }),
-          ]);
-        }
+        )) as never;
       };
       const waitForResponse: WaitForResponse = (match, opts = {}) => {
         knownOptions("waitForResponse", opts, RESPONSE_OPTIONS);
         const { timeoutMs = 15000, body: wantBody = true } = opts;
-        const matches = (info: {
-          url: string;
-          status: number;
-          method?: string;
-          mimeType: string;
-        }) =>
+        type Info = Omit<CapturedResponse, "body" | "json">;
+        const matches = (info: Omit<Info, "headers"> & { method?: string }) =>
           typeof match === "string"
             ? info.url.includes(match)
             : match instanceof RegExp
               ? match.test(info.url)
               : Boolean(match(info));
-        const describeMatch = () =>
-          typeof match === "string"
-            ? JSON.stringify(match)
-            : match instanceof RegExp
-              ? String(match)
-              : "matching response";
+        const infoOf = (response: Info): Info => ({
+          url: response.url,
+          status: response.status,
+          headers: response.headers ?? {},
+          mimeType: response.mimeType ?? "",
+        });
+        const { promise, resolve, reject } =
+          Promise.withResolvers<CapturedResponse>();
+        const requests = new Map<string, { url: string; method: string }>();
+        const statuses = new Map<string, number>();
+        const finished = new Set<string>();
+        const pendingMatch = new Map<string, Info>();
 
-        return new Promise<CapturedResponse>((resolve, reject) => {
-          const requests = new Map<string, { url: string; method: string }>();
-          const extraInfo = new Map<
-            string,
-            { statusCode: number; headers: Record<string, string> }
-          >();
-          const finished = new Set<string>();
-          const pendingMatch = new Map<
-            string,
-            {
-              url: string;
-              status: number;
-              headers: Record<string, string>;
-              mimeType: string;
-            }
-          >();
-          let done = false;
-
-          const cleanupListeners = () => {
-            clearTimeout(deadline);
-            disposers.delete(onDispose);
-            client.off(`Network.requestWillBeSent.${boundSessionId}`, onReq);
-            client.off(
-              `Network.responseReceivedExtraInfo.${boundSessionId}`,
-              onExtra
-            );
-            client.off(`Network.responseReceived.${boundSessionId}`, onResp);
-            client.off(`Network.loadingFinished.${boundSessionId}`, onFin);
-            client.off(`Network.loadingFailed.${boundSessionId}`, onFail);
-          };
-
-          const finish = (
-            outcome: { ok: CapturedResponse } | { err: Error }
-          ) => {
-            if (done) return;
-            done = true;
-            cleanupListeners();
-            if ("ok" in outcome) resolve(outcome.ok);
-            else reject(outcome.err);
-          };
-
-          const onDispose = () => finish({ err: new TabClosedError() });
-
-          const readAndResolve = async (
-            requestId: string,
-            info: {
-              url: string;
-              status: number;
-              headers: Record<string, string>;
-              mimeType: string;
-            }
-          ) => {
-            if (!wantBody) return finish({ ok: info });
+        const readAndResolve = async (requestId: string, info: Info) => {
+          if (!wantBody) return resolve(info);
+          try {
+            const raw = await send("Network.getResponseBody", { requestId });
+            const body = raw.base64Encoded
+              ? Buffer.from(raw.body, "base64").toString("utf8")
+              : raw.body;
+            const captured: CapturedResponse = { ...info, body };
             try {
-              const raw = await send("Network.getResponseBody", { requestId });
-              const text = raw.base64Encoded
-                ? Buffer.from(raw.body, "base64").toString("utf8")
-                : raw.body;
-              let json: unknown;
-              if (text.trim()) {
-                try {
-                  json = JSON.parse(text);
-                } catch {
-                  // non-JSON body
-                }
-              }
-              finish({
-                ok: {
-                  ...info,
-                  body: text,
-                  ...(json !== undefined ? { json } : {}),
-                },
-              });
+              captured.json = JSON.parse(body);
             } catch {
-              // 204/304 or empty response body has no stored resource.
-              finish({ ok: { ...info, body: "" } });
+              // empty or non-JSON body
             }
-          };
+            resolve(captured);
+          } catch {
+            // 204/304 or empty response body has no stored resource.
+            resolve({ ...info, body: "" });
+          }
+        };
 
-          const onReq = ({
-            requestId,
-            request,
-            redirectResponse,
-          }: {
-            requestId: string;
-            request: { url: string; method: string };
-            redirectResponse?: {
-              url: string;
-              status: number;
-              headers?: Record<string, string>;
-              mimeType?: string;
-            };
-          }) => {
-            if (done) return;
-            const prevMethod = requests.get(requestId)?.method;
-            if (redirectResponse) {
-              const info = {
-                url: redirectResponse.url,
-                status: redirectResponse.status,
-                headers: redirectResponse.headers ?? {},
-                mimeType: redirectResponse.mimeType ?? "",
-              };
-              if (matches({ ...info, method: prevMethod ?? request.method })) {
-                finish({
-                  ok: wantBody ? { ...info, body: "" } : info,
-                });
-                return;
+        const onDispose = () => reject(new TabClosedError());
+        disposers.add(onDispose);
+        const deadline = setTimeout(
+          () =>
+            reject(
+              new Error(
+                `waitForResponse timed out after ${timeoutMs}ms waiting for ${
+                  typeof match === "string"
+                    ? JSON.stringify(match)
+                    : match instanceof RegExp
+                      ? match
+                      : "matching response"
+                }`
+              )
+            ),
+          timeoutMs
+        );
+        const offs = [
+          on(
+            "Network.requestWillBeSent",
+            ({ requestId, request, redirectResponse }) => {
+              const { url, method } = request;
+              if (redirectResponse) {
+                const info = infoOf(redirectResponse);
+                const redirected = requests.get(requestId)?.method ?? method;
+                if (matches({ ...info, method: redirected }))
+                  return resolve(wantBody ? { ...info, body: "" } : info);
               }
+              requests.set(requestId, { url, method });
+              finished.delete(requestId);
             }
-            requests.set(requestId, {
-              url: request.url,
-              method: request.method,
-            });
-            finished.delete(requestId);
-          };
-
-          const onExtra = ({
-            requestId,
-            statusCode,
-            headers,
-          }: {
-            requestId: string;
-            statusCode: number;
-            headers?: Record<string, string>;
-          }) => {
-            if (done) return;
-            extraInfo.set(requestId, { statusCode, headers: headers ?? {} });
-          };
-
-          const onResp = ({
-            requestId,
-            response,
-          }: {
-            requestId: string;
-            response: {
-              url: string;
-              status: number;
-              headers: Record<string, string>;
-              mimeType: string;
-            };
-          }) => {
-            if (done) return;
+          ),
+          on(
+            "Network.responseReceivedExtraInfo",
+            ({ requestId, statusCode }) => {
+              statuses.set(requestId, statusCode);
+            }
+          ),
+          on("Network.responseReceived", ({ requestId, response }) => {
+            const info = infoOf(response);
             const method = requests.get(requestId)?.method;
-            const info = {
-              url: response.url,
-              status: response.status,
-              headers: response.headers ?? {},
-              mimeType: response.mimeType ?? "",
-            };
             if (!matches({ ...info, method })) return;
-            if (!wantBody || finished.has(requestId)) {
+            if (!wantBody || finished.has(requestId))
               void readAndResolve(requestId, info);
-            } else {
-              pendingMatch.set(requestId, info);
-            }
-          };
-
-          const onFin = ({ requestId }: { requestId: string }) => {
-            if (done) return;
+            else pendingMatch.set(requestId, info);
+          }),
+          on("Network.loadingFinished", ({ requestId }) => {
             finished.add(requestId);
             const info = pendingMatch.get(requestId);
-            if (info) {
-              pendingMatch.delete(requestId);
-              void readAndResolve(requestId, info);
-            }
-          };
-
-          const onFail = ({
-            requestId,
-            errorText: reason,
-            corsErrorStatus,
-          }: {
-            requestId: string;
-            errorText?: string;
-            corsErrorStatus?: { corsError?: string };
-          }) => {
-            if (done) return;
+            pendingMatch.delete(requestId);
+            if (info) void readAndResolve(requestId, info);
+          }),
+          on("Network.loadingFailed", (event) => {
+            const { requestId, corsErrorStatus } = event;
+            const reason = event.errorText || "network error";
+            const failed = (url: string, detail: string) =>
+              reject(new Error(`waitForResponse: ${url} failed (${detail})`));
             const info = pendingMatch.get(requestId);
-            if (info) {
-              pendingMatch.delete(requestId);
-              finish({
-                err: new Error(
-                  `waitForResponse: ${info.url} failed (${reason || "network error"})`
-                ),
-              });
-              return;
-            }
+            if (info) return failed(info.url, reason);
             // A CORS-blocked response (such as a bot-manager 403 with no ACAO
             // header) fires loadingFailed without responseReceived; fail fast
             // with its HTTP status instead of timing out.
             const req = requests.get(requestId);
-            if (!req) return;
-            const extra = extraInfo.get(requestId);
-            const status = extra?.statusCode ?? 0;
-            if (
-              matches({
-                url: req.url,
-                status,
-                method: req.method,
-                mimeType: "",
-              })
-            ) {
-              const detail = [
-                status ? `HTTP ${status}` : "",
-                corsErrorStatus?.corsError
-                  ? `CORS: ${corsErrorStatus.corsError}`
-                  : "",
-                reason || "network error",
-              ]
+            const status = statuses.get(requestId) ?? 0;
+            if (!req || !matches({ ...req, status, mimeType: "" })) return;
+            const cors = corsErrorStatus?.corsError;
+            failed(
+              req.url,
+              [status && `HTTP ${status}`, cors && `CORS: ${cors}`, reason]
                 .filter(Boolean)
-                .join(", ");
-              finish({
-                err: new Error(
-                  `waitForResponse: ${req.url} failed (${detail})`
-                ),
-              });
-            }
-          };
-
-          const deadline = setTimeout(
-            () =>
-              finish({
-                err: new Error(
-                  `waitForResponse timed out after ${timeoutMs}ms waiting for ${describeMatch()}`
-                ),
-              }),
-            timeoutMs
-          );
-          disposers.add(onDispose);
-          client.on(`Network.requestWillBeSent.${boundSessionId}`, onReq);
-          client.on(
-            `Network.responseReceivedExtraInfo.${boundSessionId}`,
-            onExtra
-          );
-          client.on(`Network.responseReceived.${boundSessionId}`, onResp);
-          client.on(`Network.loadingFinished.${boundSessionId}`, onFin);
-          client.on(`Network.loadingFailed.${boundSessionId}`, onFail);
+                .join(", ")
+            );
+          }),
+        ];
+        return promise.finally(() => {
+          clearTimeout(deadline);
+          disposers.delete(onDispose);
+          for (const off of offs) off();
         });
       };
       const settle: Settle = async (opts = {}) => {
@@ -1784,64 +1549,35 @@ export async function runProbe<T = unknown>(
       };
       const goto: Goto = async (url, opts = {}) => {
         knownOptions("goto", opts, GOTO_OPTIONS);
-        const wait: GotoWait = opts.wait ?? "settle";
+        const { wait = "settle", ...settleOpts } = opts;
         if (!GOTO_WAITS.has(wait))
           throw new Error(
             `goto: unknown wait ${JSON.stringify(wait)}; use "settle", "dom", "load" or "none"`
           );
-        let settled = false;
-        let loaderId: string | undefined;
-        if (wait === "dom" || wait === "load") {
-          let onDom: (() => void) | undefined;
-          let onLoad: (() => void) | undefined;
-          const fired = new Promise<boolean>((resolve) => {
-            onLoad = () => resolve(true);
-            client.once(`Page.loadEventFired.${boundSessionId}`, onLoad);
-            if (wait === "dom") {
-              onDom = () => resolve(true);
-              client.once(`Page.domContentEventFired.${boundSessionId}`, onDom);
-            }
-          });
-          const cleanupWait = () => {
-            if (onDom)
-              client.off(`Page.domContentEventFired.${boundSessionId}`, onDom);
-            if (onLoad)
-              client.off(`Page.loadEventFired.${boundSessionId}`, onLoad);
-          };
-          try {
-            const navigation = await send("Page.navigate", { url });
-            if (navigation.errorText)
-              throw new Error(`goto ${url}: ${navigation.errorText}`);
-            loaderId = navigation.loaderId;
-            settled = !loaderId
-              ? true
-              : await Promise.race([
-                  fired,
-                  delay(opts.timeoutMs ?? 15000, false, { ref: false }),
-                ]);
-          } finally {
-            cleanupWait();
-          }
-        } else {
+        const { promise: fired, resolve: fire } =
+          Promise.withResolvers<boolean>();
+        const offs = [on("Page.loadEventFired", () => fire(true))];
+        if (wait === "dom")
+          offs.push(on("Page.domContentEventFired", () => fire(true)));
+        try {
           const navigation = await send("Page.navigate", { url });
           if (navigation.errorText)
             throw new Error(`goto ${url}: ${navigation.errorText}`);
-          loaderId = navigation.loaderId;
-          if (wait === "settle") {
-            const settleOpts: SettleOptions = {};
-            if (opts.quietMs !== undefined) settleOpts.quietMs = opts.quietMs;
-            if (opts.timeoutMs !== undefined)
-              settleOpts.timeoutMs = opts.timeoutMs;
-            if (opts.maxInFlight !== undefined)
-              settleOpts.maxInFlight = opts.maxInFlight;
-            settled = await settle(settleOpts);
-          }
+          const { loaderId } = navigation;
+          const settled =
+            wait === "settle"
+              ? await settle(settleOpts)
+              : wait !== "none" &&
+                (!loaderId ||
+                  (await within(fired, opts.timeoutMs ?? 15000, false)));
+          return {
+            url: await evaluateValue(() => location.href, []).catch(pageUrl),
+            status: network.status(loaderId),
+            settled,
+          };
+        } finally {
+          for (const off of offs) off();
         }
-        return {
-          url: await evaluateValue(() => location.href, []).catch(pageUrl),
-          status: network.status(loaderId),
-          settled,
-        };
       };
       const snapshot: Snapshot = async (opts = {}) => {
         knownOptions("snapshot", opts, SNAPSHOT_OPTIONS);
@@ -1851,33 +1587,34 @@ export async function runProbe<T = unknown>(
         )) as PageSnapshot;
       };
       const scroll: Scroll = async (target = 1000) => {
-        let selector: string | null = null;
-        let x: number | null = null;
-        let y: number | null = null;
-        let to: "top" | "bottom" | null = null;
-        if (typeof target === "number") {
-          y = target;
-        } else if (target === "top" || target === "bottom") {
-          to = target;
-        } else if (typeof target === "object" && target !== null) {
+        if (typeof target === "object" && target !== null)
           knownOptions("scroll", target, SCROLL_OPTIONS);
-          selector = target.selector ?? null;
-          x = target.x ?? null;
-          y = target.y ?? null;
-          if (target.to !== undefined) {
-            if (target.to !== "top" && target.to !== "bottom")
-              throw new Error(
-                `scroll: unknown to ${JSON.stringify(target.to)}; use "top" or "bottom"`
-              );
-            to = target.to;
-          }
-        } else {
+        else if (
+          typeof target !== "number" &&
+          target !== "top" &&
+          target !== "bottom"
+        )
           throw new Error(
             'scroll: pass a pixel delta, "top", "bottom", or { x, y, to, selector }'
           );
-        }
+        const { selector, x, y, to }: ScrollOptions =
+          typeof target === "number"
+            ? { y: target }
+            : typeof target === "string"
+              ? { to: target }
+              : target;
+        if (to !== undefined && to !== "top" && to !== "bottom")
+          throw new Error(
+            `scroll: unknown to ${JSON.stringify(to)}; use "top" or "bottom"`
+          );
         return (await evaluateOnce(
-          inPageCall(scrollInPage, selector, x, y, to)
+          inPageCall(
+            scrollInPage,
+            selector ?? null,
+            x ?? null,
+            y ?? null,
+            to ?? null
+          )
         )) as ScrollResult;
       };
       const screenshot: Screenshot = async (path, opts = {}) => {
@@ -1894,15 +1631,12 @@ export async function runProbe<T = unknown>(
             }
           : undefined;
         const file = resolve(path);
-        const [{ data }] = await Promise.all([
-          send("Page.captureScreenshot", {
-            format,
-            captureBeyondViewport: Boolean(clip),
-            clip,
-          }),
-          mkdir(dirname(file), { recursive: true }),
-        ]);
-        await writeFile(file, Buffer.from(data, "base64"));
+        const { data } = await send("Page.captureScreenshot", {
+          format,
+          captureBeyondViewport: Boolean(clip),
+          clip,
+        });
+        await Bun.write(file, Buffer.from(data, "base64"));
         return file;
       };
       const download: Download = async (url, path, opts = {}) => {
@@ -1949,24 +1683,18 @@ export async function runProbe<T = unknown>(
           if (stream) {
             for (;;) {
               const part = await send("IO.read", { handle: stream });
-              if (part.data) {
-                chunks.push(
-                  part.base64Encoded
-                    ? Buffer.from(part.data, "base64")
-                    : Buffer.from(part.data, "utf8")
-                );
-              }
+              chunks.push(
+                Buffer.from(part.data, part.base64Encoded ? "base64" : "utf8")
+              );
               if (part.eof) break;
             }
           }
-          const buf = Buffer.concat(chunks);
           const file = resolve(path);
-          await mkdir(dirname(file), { recursive: true });
-          await writeFile(file, buf);
+          const bytes = await Bun.write(file, chunks);
           return {
             path: file,
             status: resource.httpStatusCode ?? 200,
-            bytes: buf.length,
+            bytes,
             headers: (resource.headers ?? {}) as Record<string, string>,
           };
         } finally {
@@ -2088,7 +1816,7 @@ export async function runProbe<T = unknown>(
           throw new TypeError(
             `click expects a CSS selector string, { text, selector? }, { x, y } point, or finder function, got ${typeof target}`
           );
-        let find: (...args: unknown[]) => unknown;
+        let find: Finder;
         let args: unknown[];
         let label: string;
         let human: boolean | undefined;
@@ -2105,7 +1833,7 @@ export async function runProbe<T = unknown>(
             );
           if (selector !== undefined && typeof selector !== "string")
             throw new TypeError("click({ selector }) expects a string");
-          find = findByTextInPage as (...args: unknown[]) => unknown;
+          find = findByTextInPage as Finder;
           args = isRegex
             ? [text.source, true, text.flags, selector ?? null]
             : [text, false, "", selector ?? null];
@@ -2124,11 +1852,11 @@ export async function runProbe<T = unknown>(
                 if (r.width > 0 && r.height > 0) return el;
               }
               return all[0] ?? null;
-            }) as (...args: unknown[]) => unknown;
+            }) as Finder;
             args = [target];
             label = target;
           } else {
-            find = target as (...args: unknown[]) => unknown;
+            find = target as Finder;
             args = pollOpts.args ?? [];
             const fnPreview = target.toString().replace(/\s+/g, " ").trim();
             label =
@@ -2138,84 +1866,51 @@ export async function runProbe<T = unknown>(
           }
         }
         const checkPoint = () =>
-          evaluateOnce(
-            inPageCall(
-              clickPointInPage,
-              find as (...args: unknown[]) => unknown,
-              args
-            )
-          );
-        const isPoint = (value: unknown) =>
+          evaluateOnce(inPageCall(clickPointInPage, find, args));
+        const isPoint = (value: unknown): value is Point =>
           typeof value === "object" && value !== null && "x" in value;
-        const pressOpts = human ? { human: true, from: pointer } : undefined;
-        let initialLast: unknown;
-        let initialError: Error | undefined;
+        const { timeoutMs = 10000, intervalMs = 150 } = pollOpts;
+        let last: unknown;
+        let lastError: Error | undefined;
         try {
-          const immediate = await checkPoint();
-          if (isPoint(immediate)) {
-            pointer = await pressAt(send, immediate as Point, pressOpts);
-            return;
-          }
-          initialLast = immediate;
+          last = await checkPoint();
         } catch (error) {
-          const failure = error as Error;
-          if (
-            failure instanceof CdpProtocolError &&
-            !navigated.test(failure.message)
-          )
-            throw failure;
-          const fatal = unrecoverablePageError(failure);
-          if (fatal) throw fatal;
-          initialError = failure;
+          lastError = retryable(error as Error);
         }
-        const timeoutMs = pollOpts.timeoutMs ?? 10000;
-        const intervalMs = pollOpts.intervalMs ?? 150;
-        const ended = new AbortController();
-        const watching = watch(
-          inPageCall(
-            watchClickInPage,
-            watchInPage,
-            clickPointInPage,
-            find as (...args: unknown[]) => unknown,
-            args
-          ),
-          ended.signal
+        const point = isPoint(last)
+          ? last
+          : await watchAndPoll(
+              inPageCall(
+                watchClickInPage,
+                watchInPage,
+                clickPointInPage,
+                find,
+                args
+              ),
+              (stopped) =>
+                poll(
+                  "click",
+                  checkPoint,
+                  isPoint,
+                  async (value, error) => {
+                    const miss = (value as { miss?: string } | undefined)?.miss;
+                    const hint =
+                      miss === "matched no element"
+                        ? await visibleControlsHint()
+                        : "";
+                    return `: ${label} ${miss ?? `failed: ${error}`}${hint}`;
+                  },
+                  { timeoutMs, intervalMs },
+                  stopped,
+                  last,
+                  lastError
+                )
+            );
+        pointer = await pressAt(
+          send,
+          point as Point,
+          human ? { human, from: pointer } : undefined
         );
-        const changed = watching.then((found) =>
-          found ? found.value : new Promise<never>(() => {})
-        );
-        changed.catch(() => {});
-        const polling = poll(
-          "click",
-          checkPoint,
-          pollOpts,
-          { timeoutMs: 10000, intervalMs: 150 },
-          isPoint,
-          async (last, error) => {
-            const miss = (last as { miss?: string } | undefined)?.miss;
-            const hint =
-              miss === "matched no element" ? await visibleControlsHint() : "";
-            return `: ${label} ${miss ?? `failed: ${error}`}${hint}`;
-          },
-          ended.signal,
-          {
-            delayMs: Math.min(intervalMs, Math.floor(timeoutMs / 2)),
-            last: initialLast,
-            lastError: initialError,
-          }
-        );
-        polling.catch(() => {});
-        let point: unknown;
-        try {
-          point = await Promise.race([polling, changed]);
-        } finally {
-          ended.abort();
-          await Promise.race([
-            Promise.allSettled([watching, polling]),
-            delay(1000, undefined, { ref: false }),
-          ]);
-        }
-        pointer = await pressAt(send, point as Point, pressOpts);
       };
       const fill: Fill = async (target, value, opts = {}) => {
         knownOptions("fill", opts, FILL_OPTIONS);
@@ -2267,11 +1962,6 @@ export async function runProbe<T = unknown>(
       const dispose = () => {
         for (const fn of [...disposers]) fn();
         network.dispose();
-        if (!isPersonal)
-          client.off(
-            `Page.javascriptDialogOpening.${boundSessionId}`,
-            onDialog
-          );
       };
       return { page, dispose };
     };
@@ -2282,41 +1972,19 @@ export async function runProbe<T = unknown>(
         throw new Error(
           "withTab is unavailable in --personal sessions (chrome.debugger reaches only one tab)"
         );
-      const { targetId: childTargetId } = await client.Target.createTarget({
+      const tab: OpenTab = await client.Target.createTarget({
         url: "about:blank",
-        background: true,
       });
-      const entry: {
-        targetId: string;
-        sessionId?: string;
-        dispose?: () => void;
-      } = { targetId: childTargetId };
-      openTabs.add(entry);
+      openTabs.add(tab);
       try {
-        const { sessionId: childSessionId } =
-          await client.Target.attachToTarget({
-            targetId: childTargetId,
-            flatten: true,
-          });
-        entry.sessionId = childSessionId;
-        const bound = await bindPage(
-          childTargetId,
-          childSessionId,
-          false,
-          true
-        );
-        entry.dispose = bound.dispose;
+        const { sessionId } = await attach(client, tab.targetId);
+        tab.sessionId = sessionId;
+        const bound = await bindPage(tab.targetId, sessionId, false, true);
+        tab.dispose = bound.dispose;
         return await fn(bound.page);
       } finally {
-        openTabs.delete(entry);
-        entry.dispose?.();
-        if (entry.sessionId)
-          await client.Target.detachFromTarget({
-            sessionId: entry.sessionId,
-          }).catch(() => {});
-        await client.Target.closeTarget({ targetId: childTargetId }).catch(
-          () => {}
-        );
+        openTabs.delete(tab);
+        await closeTab(client, tab);
       }
     };
     const sleep = async (ms: number) => {
@@ -2410,7 +2078,7 @@ async function main() {
   let snippet: string | Probe;
   if (options.file) {
     const probe: unknown = (
-      await import(pathToFileURL(resolve(options.file)).href)
+      await import(Bun.pathToFileURL(resolve(options.file)).href)
     ).default;
     if (typeof probe !== "function")
       throw new Error("Probe module must default-export a function");

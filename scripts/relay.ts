@@ -1,16 +1,16 @@
-import { randomUUID } from "node:crypto";
-import { rename, rm, writeFile } from "node:fs/promises";
-import { setTimeout as delay } from "node:timers/promises";
 import type { Server, ServerWebSocket } from "bun";
+import { connect } from "./cdp";
 import {
-  type Chrome,
   type ChromeProfile,
+  type LaunchedChrome,
   launchChrome,
   profileDownloads,
   stopChrome,
   trackDownload,
+  within,
 } from "./chrome";
 import { type ElectronApp, launchApp } from "./electron";
+import { config, onShutdown, publish, stopping } from "./host";
 
 // A detached process that holds one CDP connection for the probes after it.
 // Attachment: Chrome 144+ asks the user to allow every new CDP WebSocket to a
@@ -99,17 +99,14 @@ type Request =
   | { resolve: (message: Message) => void }
   | { client: Socket; id: number | undefined; browserSession: string };
 
-const [statePath = "", rawConfig = "{}"] = process.argv.slice(2);
-const config = JSON.parse(rawConfig) as RelayConfig;
 const idleMs = config.idleMs ?? 5 * 60 * 1000;
 const pending = new Map<number, Request>();
 const owners = new Map<string, Owner>();
 const clients = new Set<Socket>();
-let chrome: Chrome | undefined;
-let upstream: WebSocket;
+let chrome: LaunchedChrome | undefined;
+let upstream: Bun.WebSocket | undefined;
 let server: Server<Client> | undefined;
 let idle: ReturnType<typeof setTimeout> | undefined;
-let stopping: Promise<never> | undefined;
 let nextId = 1;
 let busy = false;
 /** Listeners for the relay's own browser-level events (no sessionId). */
@@ -118,7 +115,7 @@ const browserEvents = new Set<(message: Message) => void>();
 const send = (command: Command, request?: Request) => {
   const id = nextId++;
   if (request) pending.set(id, request);
-  upstream.send(JSON.stringify({ ...command, id }));
+  upstream?.send(JSON.stringify({ ...command, id }));
 };
 
 const call = (command: Command) =>
@@ -131,38 +128,22 @@ const closeBrowser = () =>
 
 // Ends what this process owns: its launched Chrome (gracefully, so cookies are
 // flushed), then the upstream connection, which ends Chrome's debugging banner.
-const shutdown = (error?: unknown) => {
-  stopping ??= (async () => {
-    clearTimeout(idle);
-    if (chrome)
-      await stopChrome(chrome, {
-        cancelDownload: (guid) =>
-          call({ method: "Browser.cancelDownload", params: { guid } }),
-        close: closeBrowser,
-      });
-    if (upstream && upstream.readyState !== WebSocket.CLOSED) {
-      const closed = new Promise((resolve) =>
-        upstream.addEventListener("close", resolve, { once: true })
-      );
-      upstream.close();
-      await Promise.race([closed, delay(1000)]);
-    }
-    if (error && process.send && process.connected) {
-      const { message, code, syscall } = error as NodeJS.ErrnoException;
-      await new Promise((resolve) =>
-        process.send?.(
-          { error: message ?? String(error), code, syscall },
-          undefined,
-          undefined,
-          resolve
-        )
-      );
-    }
-    await rm(statePath, { force: true });
-    process.exit(error ? 1 : 0);
-  })();
-  return stopping;
-};
+const shutdown = onShutdown(async () => {
+  clearTimeout(idle);
+  if (chrome)
+    await stopChrome(chrome, {
+      cancelDownload: (guid) =>
+        call({ method: "Browser.cancelDownload", params: { guid } }),
+      close: closeBrowser,
+    });
+  const socket = upstream;
+  if (!socket || socket.readyState === WebSocket.CLOSED) return;
+  const closed = new Promise((resolve) =>
+    socket.addEventListener("close", resolve, { once: true })
+  );
+  socket.close();
+  await within(closed, 1000);
+});
 
 const armIdle = () => {
   clearTimeout(idle);
@@ -173,7 +154,7 @@ const detachAll = (client: Socket) => {
   for (const [sessionId, owner] of owners)
     if (owner.client === client) {
       owners.delete(sessionId);
-      if (upstream.readyState === WebSocket.OPEN)
+      if (upstream?.readyState === WebSocket.OPEN)
         send({ method: "Target.detachFromTarget", params: { sessionId } });
     }
 };
@@ -196,35 +177,7 @@ const forward = (client: Socket, data: string) => {
   send(command, { client, id, browserSession });
 };
 
-for (const signal of ["SIGINT", "SIGTERM"] as const)
-  process.once(signal, () => void shutdown());
-process.on("uncaughtException", (error) => void shutdown(error));
-process.on("unhandledRejection", (error) => void shutdown(error));
-
-try {
-  if (config.launch)
-    chrome = await launchChrome({ ...config.launch, keepSocket: true });
-  if (config.app) chrome = await launchApp(config.app, { keepSocket: true });
-} catch (error) {
-  await shutdown(error);
-}
-
-upstream =
-  chrome?.socket ?? new WebSocket(chrome?.endpoint ?? config.endpoint ?? "");
-upstream.addEventListener("error", (event) => void shutdown(event), {
-  once: true,
-});
-upstream.addEventListener(
-  "close",
-  () =>
-    void shutdown(
-      server
-        ? undefined
-        : new Error("Browser connection closed before the relay was ready")
-    ),
-  { once: true }
-);
-upstream.addEventListener("message", (event) => {
+const receive = (event: MessageEvent) => {
   const message = JSON.parse(String(event.data)) as Message;
   if (message.id !== undefined) {
     const request = pending.get(message.id);
@@ -253,14 +206,14 @@ upstream.addEventListener("message", (event) => {
     owners.delete(child);
   if (message.sessionId === owner.browserSession) delete message.sessionId;
   owner.client.send(JSON.stringify(message));
-});
+};
 
 // The session's tab in an app is its main window: the first page that is not
 // DevTools, which an app opens a moment after CDP is ready.
 async function appWindow() {
   // Target discovery reports every existing target, then each new one or
   // change, so the window is found the moment it exists.
-  const { promise, resolve } = Promise.withResolvers<string | null>();
+  const { promise, resolve } = Promise.withResolvers<string>();
   const onTarget = ({ method, params }: Message) => {
     const info = params?.targetInfo;
     if (
@@ -272,16 +225,14 @@ async function appWindow() {
       resolve(info.targetId);
   };
   browserEvents.add(onTarget);
-  const timer = setTimeout(() => resolve(null), 30_000);
   try {
     await call({
       method: "Target.setDiscoverTargets",
       params: { discover: true },
     });
-    const targetId = await promise;
+    const targetId = await within(promise, 30_000);
     if (targetId) return targetId;
   } finally {
-    clearTimeout(timer);
     browserEvents.delete(onTarget);
     await call({
       method: "Target.setDiscoverTargets",
@@ -291,112 +242,112 @@ async function appWindow() {
   throw new Error(`${config.app?.name} opened no window within 30 seconds`);
 }
 
-const onUpstreamOpen = async () => {
-  try {
-    const path = `/${randomUUID()}`;
-    let targetId: string | undefined;
-    if (config.app) targetId = await appWindow();
-    else if (chrome) {
-      // The session's tab: every probe in the session continues on it.
-      const [, created] = await Promise.all([
-        call({
-          method: "Browser.setDownloadBehavior",
-          params: profileDownloads(chrome),
-        }),
-        call({
-          method: "Target.createTarget",
-          params: { url: "about:blank", background: true },
-        }),
-      ]);
-      if (created.error) throw new Error(created.error.message);
-      targetId = created.result?.targetId;
-    }
-    server = Bun.serve<Client>({
-      hostname: "127.0.0.1",
-      port: 0,
-      fetch(req, bun) {
-        const { pathname } = new URL(req.url);
-        if (pathname === `${path}/status`) {
-          const status: RelayStatus = { busy, closing: Boolean(stopping) };
-          return Response.json(status);
-        }
-        if (stopping) return new Response("Closing", { status: 503 });
-        const end = pathname === `${path}/end`;
-        if (!end && pathname !== path)
-          return new Response(null, { status: 404 });
-        // One tab, one driver: concurrent probes race on navigation and input.
-        if (!end && chrome && busy)
-          return new Response("Session busy", { status: 409 });
-        if (bun.upgrade(req, { data: { end, queued: [] } })) {
-          if (!end && chrome) busy = true;
-          return;
-        }
-        return new Response("Expected a WebSocket upgrade", { status: 426 });
-      },
-      websocket: {
-        async open(client) {
-          if (client.data.end) {
-            client.close(1000, "Session ending");
-            return void shutdown();
-          }
-          clients.add(client);
-          armIdle();
-          const { result, error } = await call({
-            method: "Target.attachToBrowserTarget",
-          });
-          if (error || !result?.sessionId)
-            return client.close(1011, (error?.message ?? "").slice(0, 120));
-          const browserSession = result.sessionId;
-          client.data.browserSession = browserSession;
-          owners.set(browserSession, { client, browserSession });
-          if (client.readyState !== WebSocket.OPEN) return detachAll(client);
-          for (const data of client.data.queued) forward(client, data);
-          client.data.queued = [];
-        },
-        message(client, data) {
-          const text = String(data);
-          if (client.data.browserSession) forward(client, text);
-          else client.data.queued.push(text);
-        },
-        close(client) {
-          if (client.data.end) return;
-          clients.delete(client);
-          busy = false;
-          detachAll(client);
-          armIdle();
-        },
-      },
-    });
-    const state: RelayState = {
-      pid: process.pid,
-      url: `ws://127.0.0.1:${server.port}${path}`,
-      ...(chrome && {
-        session: config.session,
-        targetId,
-        chromePid: chrome.child.pid,
-        // Unique to this launch: it proves a Chrome left by a killed host is ours.
-        chromeEndpoint: chrome.endpoint,
-        profile: chrome.profile,
-        keptProfile: chrome.kept,
-        headless: Boolean(config.launch?.headless),
-        app: config.app,
-        idleMs,
+try {
+  if (config.launch) chrome = await launchChrome(config.launch);
+  if (config.app) chrome = await launchApp(config.app);
+  // The user may take any time to approve Chrome's remote-debugging prompt.
+  const client =
+    chrome?.client ?? (await connect(config.endpoint ?? "", 2 ** 31 - 1));
+  upstream = client.release();
+  upstream.addEventListener("message", receive);
+  void client.closed.then(() =>
+    shutdown(
+      server
+        ? undefined
+        : new Error("Browser connection closed before the relay was ready")
+    )
+  );
+  const path = `/${crypto.randomUUID()}`;
+  let targetId: string | undefined;
+  if (config.app) targetId = await appWindow();
+  else if (chrome) {
+    // The session's tab: every probe in the session continues on it.
+    const [, created] = await Promise.all([
+      call({
+        method: "Browser.setDownloadBehavior",
+        params: profileDownloads(chrome),
       }),
-    };
-    await writeFile(`${statePath}.tmp`, JSON.stringify(state), {
-      mode: 0o600,
-    });
-    await rename(`${statePath}.tmp`, statePath);
-    armIdle();
-    process.send?.({ state });
-    process.disconnect?.();
-  } catch (error) {
-    void shutdown(error);
+      call({
+        method: "Target.createTarget",
+        params: { url: "about:blank", background: true },
+      }),
+    ]);
+    if (created.error) throw new Error(created.error.message);
+    targetId = created.result?.targetId;
   }
-};
-
-if (upstream.readyState === WebSocket.OPEN) void onUpstreamOpen();
-else
-  upstream.addEventListener("open", () => void onUpstreamOpen(), {
-    once: true,
+  server = Bun.serve<Client>({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(req, bun) {
+      const { pathname } = new URL(req.url);
+      if (pathname === `${path}/status`) {
+        const status: RelayStatus = { busy, closing: Boolean(stopping) };
+        return Response.json(status);
+      }
+      if (stopping) return new Response("Closing", { status: 503 });
+      const end = pathname === `${path}/end`;
+      if (!end && pathname !== path) return new Response(null, { status: 404 });
+      // One tab, one driver: concurrent probes race on navigation and input.
+      if (!end && chrome && busy)
+        return new Response("Session busy", { status: 409 });
+      if (bun.upgrade(req, { data: { end, queued: [] } })) {
+        if (!end && chrome) busy = true;
+        return;
+      }
+      return new Response("Expected a WebSocket upgrade", { status: 426 });
+    },
+    websocket: {
+      async open(client) {
+        if (client.data.end) {
+          client.close(1000, "Session ending");
+          return void shutdown();
+        }
+        clients.add(client);
+        armIdle();
+        const { result, error } = await call({
+          method: "Target.attachToBrowserTarget",
+        });
+        if (error || !result?.sessionId)
+          return client.close(1011, (error?.message ?? "").slice(0, 120));
+        const browserSession = result.sessionId;
+        client.data.browserSession = browserSession;
+        owners.set(browserSession, { client, browserSession });
+        if (client.readyState !== WebSocket.OPEN) return detachAll(client);
+        for (const data of client.data.queued) forward(client, data);
+        client.data.queued = [];
+      },
+      message(client, data) {
+        const text = String(data);
+        if (client.data.browserSession) forward(client, text);
+        else client.data.queued.push(text);
+      },
+      close(client) {
+        if (client.data.end) return;
+        clients.delete(client);
+        busy = false;
+        detachAll(client);
+        armIdle();
+      },
+    },
   });
+  const state: RelayState = {
+    pid: process.pid,
+    url: `ws://127.0.0.1:${server.port}${path}`,
+    ...(chrome && {
+      session: config.session,
+      targetId,
+      chromePid: chrome.child.pid,
+      // Unique to this launch: it proves a Chrome left by a killed host is ours.
+      chromeEndpoint: chrome.endpoint,
+      profile: chrome.profile,
+      keptProfile: chrome.kept,
+      headless: Boolean(config.launch?.headless),
+      app: config.app,
+      idleMs,
+    }),
+  };
+  armIdle();
+  await publish(state);
+} catch (error) {
+  await shutdown(error);
+}

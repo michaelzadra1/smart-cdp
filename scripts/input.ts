@@ -5,7 +5,7 @@ import type { Send } from "./probe";
 /** A point in viewport CSS pixels, with whether the page has never painted. */
 export type Point = { x: number; y: number; unpainted?: boolean };
 
-const pause = (min: number, spread: number) =>
+export const pause = (min: number, spread: number) =>
   delay(min + Math.random() * spread);
 
 /** A capture makes Chrome produce a frame, even for a hidden page. */

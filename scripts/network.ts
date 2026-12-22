@@ -1,5 +1,4 @@
-import type { CdpClient } from "./cdp";
-import type { Send } from "./probe";
+import type { OnEvent, Send } from "./probe";
 
 // Streaming, push and fire-and-forget resource types that never mark a page
 // as still loading. Including them made settle() burn its full timeout on SSE
@@ -35,11 +34,7 @@ function isEventStream(response: {
  * it: an action's request can start before a later settle() could enable
  * Network, and following costs about 70 microseconds a request.
  */
-export async function trackNetwork(
-  cdp: CdpClient,
-  send: Send,
-  sessionId: string
-) {
+export async function trackNetwork(send: Send, on: OnEvent) {
   const inFlight = new Set<string>();
   const documentStatus = new Map<string, number>();
   const waiters = new Set<() => void>();
@@ -57,66 +52,37 @@ export async function trackNetwork(
     notify();
   };
 
-  const onRequest = ({
-    requestId,
-    type,
-  }: {
-    requestId: string;
-    type?: string;
-  }) => {
-    if (type && IGNORED_TYPES.has(type)) return;
-    inFlight.add(requestId);
-    lastActivity = Date.now();
-    notify();
-  };
-
-  const onResponse = ({
-    requestId,
-    type,
-    response,
-  }: {
-    requestId: string;
-    type?: string;
-    response: {
-      status: number;
-      mimeType?: string;
-      headers?: Record<string, string>;
-    };
-  }) => {
-    if (type === "Document") documentStatus.set(requestId, response.status);
-    // fetch()-based SSE streams start as type "Fetch" and only announce
-    // text/event-stream when headers arrive.
-    if ((type && IGNORED_TYPES.has(type)) || isEventStream(response)) {
-      if (inFlight.delete(requestId)) {
-        lastActivity = Date.now();
-        notify();
-      }
-    }
-  };
-
-  // Chrome reports no end for the requests a replaced document left
-  // unfinished, so a new main document resets the count and waits for its DOM.
-  const onNavigated = ({ frame }: { frame: { parentId?: string } }) => {
-    if (!frame.parentId) {
-      inFlight.clear();
-      domReady = false;
-      lastActivity = Date.now();
-      notify();
-    }
-  };
-
   const markDomReady = () => {
     domReady = true;
     notify();
   };
 
-  cdp.on(`Network.requestWillBeSent.${sessionId}`, onRequest);
-  cdp.on(`Network.responseReceived.${sessionId}`, onResponse);
-  cdp.on(`Page.frameNavigated.${sessionId}`, onNavigated);
-  cdp.on(`Page.domContentEventFired.${sessionId}`, markDomReady);
-  cdp.on(`Page.loadEventFired.${sessionId}`, markDomReady);
-  cdp.on(`Network.loadingFinished.${sessionId}`, ended);
-  cdp.on(`Network.loadingFailed.${sessionId}`, ended);
+  on("Network.requestWillBeSent", ({ requestId, type }) => {
+    if (type && IGNORED_TYPES.has(type)) return;
+    inFlight.add(requestId);
+    lastActivity = Date.now();
+    notify();
+  });
+  on("Network.responseReceived", ({ requestId, type, response }) => {
+    if (type === "Document") documentStatus.set(requestId, response.status);
+    // fetch()-based SSE streams start as type "Fetch" and only announce
+    // text/event-stream when headers arrive.
+    if (IGNORED_TYPES.has(type) || isEventStream(response))
+      ended({ requestId });
+  });
+  // Chrome reports no end for the requests a replaced document left
+  // unfinished, so a new main document resets the count and waits for its DOM.
+  on("Page.frameNavigated", ({ frame }) => {
+    if (frame.parentId) return;
+    inFlight.clear();
+    domReady = false;
+    lastActivity = Date.now();
+    notify();
+  });
+  on("Page.domContentEventFired", markDomReady);
+  on("Page.loadEventFired", markDomReady);
+  on("Network.loadingFinished", ended);
+  on("Network.loadingFailed", ended);
 
   await send("Network.enable");
 
@@ -198,16 +164,9 @@ export async function trackNetwork(
     /** The HTTP status of the document a navigation loaded, by its loaderId. */
     status: (loaderId: string | undefined) =>
       loaderId === undefined ? undefined : documentStatus.get(loaderId),
-    /** Removes all CDP listeners and cancels pending waiters (for child tabs). */
+    /** Cancels pending waiters. */
     dispose: () => {
-      for (const cancel of [...disposers]) cancel();
-      cdp.off(`Network.requestWillBeSent.${sessionId}`, onRequest);
-      cdp.off(`Network.responseReceived.${sessionId}`, onResponse);
-      cdp.off(`Page.frameNavigated.${sessionId}`, onNavigated);
-      cdp.off(`Page.domContentEventFired.${sessionId}`, markDomReady);
-      cdp.off(`Page.loadEventFired.${sessionId}`, markDomReady);
-      cdp.off(`Network.loadingFinished.${sessionId}`, ended);
-      cdp.off(`Network.loadingFailed.${sessionId}`, ended);
+      for (const cancel of disposers) cancel();
     },
   };
 }

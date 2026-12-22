@@ -3,7 +3,7 @@
   "version": "6.9.0",
   "private": true,
   "type": "module",
-  "packageManager": "bun@1.4.4",
+  "packageManager": "bun@1.5.0",
   "scripts": {
     "lint": "biome lint .",
     "format": "biome check --write . --unsafe",
@@ -12,11 +12,10 @@
     "test": "bun test --only-failures --timeout 30000 --concurrent --max-concurrency=8"
   },
   "dependencies": {
-    "devtools-protocol": "0.0.1173815"
+    "devtools-protocol": "0.0.1779893"
   },
   "devDependencies": {
-    "@biomejs/biome": "2.6.2",
-    "@types/bun": "1.4.4",
-    "typescript": "7.0.2"
+    "@biomejs/biome": "2.6.11",
+    "@types/bun": "1.5.0"
   }
 }

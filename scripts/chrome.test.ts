@@ -1,5 +1,4 @@
 import { expect, test } from "bun:test";
-import { spawn } from "node:child_process";
 import { access, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -53,17 +52,19 @@ test("stopping a crashed browser stops the helpers it orphaned", async () => {
   const profile = await mkdtemp(join(tmpdir(), "smart-cdp-orphan-"));
   // A stand-in browser whose helper keeps writing to the profile, as Chrome's
   // renderer can for a moment after its browser is killed.
-  const child = spawn(
-    "/bin/sh",
-    ["-c", 'while :; do mkdir -p "$0"; sleep 0.02; done & wait', profile],
-    { stdio: "ignore", detached: true }
+  const child = Bun.spawn(
+    [
+      "/bin/sh",
+      "-c",
+      'while :; do mkdir -p "$0"; sleep 0.02; done & wait',
+      profile,
+    ],
+    { stdio: ["ignore", "ignore", "ignore"], detached: true }
   );
   const chrome: Chrome = {
     child,
     profile,
     kept: false,
-    exited: new Promise((resolve) => child.once("exit", resolve)),
-    running: () => child.exitCode === null && child.signalCode === null,
     downloads: new Set(),
   };
   try {
@@ -79,7 +80,7 @@ test("stopping a crashed browser stops the helpers it orphaned", async () => {
     ).toBe(false);
   } finally {
     try {
-      if (child.pid) process.kill(-child.pid, "SIGKILL");
+      process.kill(-child.pid, "SIGKILL");
     } catch {}
     await rm(profile, { recursive: true, force: true });
   }

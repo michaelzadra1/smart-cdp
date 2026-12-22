@@ -1,36 +1,30 @@
-import { type ChildProcess, spawn } from "node:child_process";
-import {
-  access,
-  mkdir,
-  mkdtemp,
-  readFile,
-  rm,
-  writeFile,
-} from "node:fs/promises";
-import { type AddressInfo, createServer } from "node:net";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { browserEndpoint, type CdpClient, connect } from "./cdp";
 
+/** `promise`, or `late` after `ms`, on a timer that keeps no process alive. */
+export const within = <T, L = undefined>(
+  promise: Promise<T>,
+  ms: number,
+  late?: L
+) => Promise.race([promise, delay(ms, late as L, { ref: false })]);
+
 /** A launched Chrome, or Electron app, that this process owns. */
 export type Chrome = {
-  child: ChildProcess;
+  child: Bun.Subprocess;
   profile: string;
   /** A --profile the caller keeps; otherwise a temp profile stopChrome removes. */
   kept: boolean;
-  endpoint?: string;
-  /** Open, PID-verified CDP client when launchChrome/launchBrowser was asked to keep it. */
-  client?: CdpClient;
-  /** Open, PID-verified raw WebSocket when launchBrowser was asked to keep it. */
-  socket?: WebSocket;
-  exited: Promise<unknown>;
-  running: () => boolean;
   /** Downloads still running, by guid, which stopChrome cancels before closing. */
   downloads: Set<string>;
-  /** Called, then cleared, each time the last running download ends. */
-  downloadsDrained?: Set<() => void>;
+  /** Called when the last running download ends. */
+  onDrained?: () => void;
 };
+
+/** A launched browser with its open CDP client, whose PID proved it ours. */
+export type LaunchedChrome = Chrome & { endpoint: string; client: CdpClient };
 
 /**
  * Browser.setDownloadBehavior for a launched Chrome: downloads go to its own
@@ -54,20 +48,7 @@ export function trackDownload(
     return;
   }
   chrome.downloads.delete(guid);
-  if (chrome.downloads.size === 0 && chrome.downloadsDrained?.size) {
-    const waiters = [...chrome.downloadsDrained];
-    chrome.downloadsDrained.clear();
-    for (const done of waiters) done();
-  }
-}
-
-/** Resolves once no download is running, by Browser.downloadProgress events. */
-function downloadsDrained(chrome: Chrome): Promise<void> {
-  if (chrome.downloads.size === 0) return Promise.resolve();
-  const { promise, resolve } = Promise.withResolvers<void>();
-  chrome.downloadsDrained ??= new Set();
-  chrome.downloadsDrained.add(resolve);
-  return promise;
+  if (!chrome.downloads.size) chrome.onDrained?.();
 }
 
 export async function chromeBinary(): Promise<string> {
@@ -84,14 +65,7 @@ export async function chromeBinary(): Promise<string> {
           "/usr/bin/chromium",
           "/usr/bin/chromium-browser",
         ];
-  for (const path of candidates) {
-    try {
-      await access(path);
-      return path;
-    } catch {
-      /* next installed browser */
-    }
-  }
+  for (const path of candidates) if (await Bun.file(path).exists()) return path;
   throw new Error(
     "Chrome not found in standard locations; set CHROME_BIN to its executable"
   );
@@ -135,7 +109,7 @@ export async function chromeProfile(
   type Info = { name?: string; gaia_given_name?: string };
   let cache: Record<string, Info>;
   try {
-    cache = JSON.parse(await readFile(path, "utf8")).profile.info_cache;
+    cache = (await Bun.file(path).json()).profile.info_cache;
   } catch (cause) {
     throw new Error(
       `Cannot read Chrome's profile list in ${path}. Use an explicit directory such as "Profile 2" instead of a profile name.`,
@@ -180,15 +154,13 @@ export async function chromeProfile(
 // A fixed port, never --remote-debugging-port=0: port 0 turns on Blink's
 // AutomationControlled feature (navigator.webdriver === true), and Google
 // sign-in rejects that browser as "not secure".
-async function reserveLoopbackPort(): Promise<number> {
-  const server = createServer();
-  await new Promise<void>((ok, fail) => {
-    server.once("error", fail);
-    server.listen(0, "127.0.0.1", ok);
+function reserveLoopbackPort(): number {
+  using listener = Bun.listen({
+    hostname: "127.0.0.1",
+    port: 0,
+    socket: { data() {} },
   });
-  const { port } = server.address() as AddressInfo;
-  await new Promise((ok) => server.close(ok));
-  return port;
+  return listener.port;
 }
 
 /**
@@ -199,26 +171,20 @@ async function reserveLoopbackPort(): Promise<number> {
  * preferences are preserved.
  */
 async function disablePasswordManager(profile: string) {
-  const dir = join(profile, "Default");
-  const path = join(dir, "Preferences");
+  const file = Bun.file(join(profile, "Default/Preferences"));
   type Preferences = {
     credentials_enable_service?: boolean;
     profile?: Record<string, unknown>;
   };
-  let prefs: Preferences = {};
-  try {
-    prefs = JSON.parse(await readFile(path, "utf8")) as Preferences;
-  } catch {
-    // No profile yet, or Chrome left it unreadable: start fresh.
-  }
+  // No profile yet, or Chrome left it unreadable: start fresh.
+  const prefs: Preferences = await file.json().catch(() => ({}));
   prefs.credentials_enable_service = false;
   prefs.profile = {
     ...prefs.profile,
     password_manager_enabled: false,
     password_manager_leak_detection: false,
   };
-  await mkdir(dir, { recursive: true });
-  await writeFile(path, JSON.stringify(prefs));
+  await file.write(JSON.stringify(prefs));
 }
 
 /**
@@ -229,19 +195,15 @@ async function disablePasswordManager(profile: string) {
 export async function launchChrome({
   headless,
   profile: keptProfile,
-  keepClient,
-  keepSocket,
   log,
   signal,
 }: {
   headless?: boolean;
   profile?: string;
-  keepClient?: boolean;
-  keepSocket?: boolean;
   log?: (line: string) => void;
   /** Aborting stops a launch still in progress, and the Chrome it spawned. */
   signal?: AbortSignal;
-}): Promise<Chrome> {
+}): Promise<LaunchedChrome> {
   const makeProfile = async () => {
     if (!keptProfile) return mkdtemp(join(tmpdir(), "smart-cdp-"));
     const path = resolve(keptProfile);
@@ -255,8 +217,6 @@ export async function launchChrome({
     binary,
     profile,
     kept: Boolean(keptProfile),
-    keepClient,
-    keepSocket,
     args: [
       "--no-first-run",
       "--no-default-browser-check",
@@ -266,70 +226,6 @@ export async function launchChrome({
     log,
     signal,
   });
-}
-
-// Opens one raw WebSocket to `endpoint`, verifies the browser PID via
-// SystemInfo.getProcessInfo, and returns the live open socket so callers
-// (like relay.ts) avoid a redundant second WebSocket handshake.
-async function connectAndVerifySocket(
-  endpoint: string,
-  expectedPid: number | undefined,
-  port: number
-): Promise<WebSocket> {
-  const ws = new WebSocket(endpoint);
-  try {
-    await new Promise<void>((resolveOpen, reject) => {
-      const timer = setTimeout(
-        () => reject(new Error(`CDP handshake timed out on port ${port}`)),
-        20_000
-      );
-      ws.addEventListener(
-        "open",
-        () => {
-          clearTimeout(timer);
-          resolveOpen();
-        },
-        { once: true }
-      );
-      ws.addEventListener(
-        "error",
-        () => {
-          clearTimeout(timer);
-          reject(new Error(`CDP socket failed on port ${port}`));
-        },
-        { once: true }
-      );
-    });
-    const processInfo = await new Promise<
-      { type: string; id: number }[] | undefined
-    >((resolveInfo, reject) => {
-      const id = 999_999;
-      const onMessage = (event: MessageEvent) => {
-        const msg = JSON.parse(String(event.data)) as {
-          id?: number;
-          result?: { processInfo?: { type: string; id: number }[] };
-          error?: { message: string };
-        };
-        if (msg.id !== id) return;
-        ws.removeEventListener("message", onMessage);
-        if (msg.error) reject(new Error(msg.error.message));
-        else resolveInfo(msg.result?.processInfo);
-      };
-      ws.addEventListener("message", onMessage);
-      ws.addEventListener(
-        "close",
-        () => reject(new Error(`CDP socket closed before PID check`)),
-        { once: true }
-      );
-      ws.send(JSON.stringify({ id, method: "SystemInfo.getProcessInfo" }));
-    });
-    if (processInfo?.find((p) => p.type === "browser")?.id !== expectedPid)
-      throw new Error(`Port ${port} belongs to another browser`);
-    return ws;
-  } catch (error) {
-    ws.close();
-    throw error;
-  }
 }
 
 /**
@@ -343,8 +239,6 @@ export async function launchBrowser({
   binary,
   profile,
   kept = false,
-  keepClient = false,
-  keepSocket = false,
   args = [],
   log,
   onSpawn,
@@ -356,10 +250,6 @@ export async function launchBrowser({
   profile: string;
   /** A profile the caller keeps; otherwise stopChrome removes it. */
   kept?: boolean;
-  /** Keep the verified CdpClient open on `chrome.client` instead of closing it. */
-  keepClient?: boolean;
-  /** Keep the verified raw WebSocket open on `chrome.socket` instead of closing it. */
-  keepSocket?: boolean;
   args?: string[];
   log?: (line: string) => void;
   onSpawn?: (pid: number) => void;
@@ -369,81 +259,58 @@ export async function launchBrowser({
    * otherwise orphan a browser it never received.
    */
   signal?: AbortSignal;
-}): Promise<Chrome> {
-  const port = await reserveLoopbackPort();
-  const child = spawn(
-    binary,
-    [
-      "--remote-debugging-address=127.0.0.1",
-      `--remote-debugging-port=${port}`,
-      `--user-data-dir=${profile}`,
-      // A window behind the user's must work like a front one: without these,
-      // Chromium throttles a covered or hidden window's renderer and its
-      // timers, and on a loaded machine delays or drops the input a probe
-      // sends it. Puppeteer launches with the same three.
-      "--disable-backgrounding-occluded-windows",
-      "--disable-renderer-backgrounding",
-      "--disable-background-timer-throttling",
-      ...args,
-    ],
-    // Its own process group, so stopChrome can reach the helpers too.
-    { stdio: "ignore", detached: true }
-  );
-  let spawnError: Error | undefined;
-  const chrome: Chrome = {
-    child,
-    profile,
-    kept,
-    exited: new Promise<void>((resolveExit) => {
-      child.once("exit", () => resolveExit());
-      child.once("error", (error) => {
-        spawnError = error;
-        resolveExit();
-      });
-    }),
-    running: () => child.exitCode === null && child.signalCode === null,
-    downloads: new Set(),
-  };
-  if (child.pid) onSpawn?.(child.pid);
-  log?.(`Owned ${name} pid=${child.pid} profile=${profile}`);
+}): Promise<LaunchedChrome> {
+  const port = reserveLoopbackPort();
+  let chrome: Chrome | undefined;
   try {
-    while (!chrome.endpoint) {
+    const child = Bun.spawn(
+      [
+        binary,
+        "--remote-debugging-address=127.0.0.1",
+        `--remote-debugging-port=${port}`,
+        `--user-data-dir=${profile}`,
+        // A window behind the user's must work like a front one: without these,
+        // Chromium throttles a covered or hidden window's renderer and its
+        // timers, and on a loaded machine delays or drops the input a probe
+        // sends it. Puppeteer launches with the same three.
+        "--disable-backgrounding-occluded-windows",
+        "--disable-renderer-backgrounding",
+        "--disable-background-timer-throttling",
+        ...args,
+      ],
+      // Its own process group, so stopChrome can reach the helpers too.
+      { stdio: ["ignore", "ignore", "ignore"], detached: true }
+    );
+    chrome = { child, profile, kept, downloads: new Set() };
+    onSpawn?.(child.pid);
+    log?.(`Owned ${name} pid=${child.pid} profile=${profile}`);
+    let endpoint: string | undefined;
+    while (!endpoint) {
       if (signal?.aborted) throw new Error(`${name} launch cancelled`);
-      if (spawnError) throw spawnError;
-      if (!chrome.running())
+      if (child.killed)
         throw new Error(
           `${name} exited before CDP became ready (profile already open?)`
         );
       try {
-        chrome.endpoint = await browserEndpoint(port);
+        endpoint = await browserEndpoint(port);
       } catch {
         await delay(20, undefined, { signal }).catch(() => {});
       }
     }
-    // The reserved port was briefly free: prove the endpoint is our child,
-    // reusing the same connection when the caller wants it.
-    if (keepSocket) {
-      chrome.socket = await connectAndVerifySocket(
-        chrome.endpoint,
-        child.pid,
-        port
-      );
-    } else {
-      const check = await connect(chrome.endpoint);
-      try {
-        const { processInfo } = await check.SystemInfo.getProcessInfo();
-        if (processInfo.find((p) => p.type === "browser")?.id !== child.pid)
-          throw new Error(`Port ${port} belongs to another browser`);
-        if (keepClient) chrome.client = check;
-      } catch (error) {
-        await check.close().catch(() => {});
-        throw error;
-      }
-      if (!keepClient) await check.close();
+    // The reserved port was briefly free: prove the endpoint is our child.
+    const client = await connect(endpoint);
+    try {
+      const { processInfo } = await client.SystemInfo.getProcessInfo();
+      if (processInfo.find((p) => p.type === "browser")?.id !== child.pid)
+        throw new Error(`Port ${port} belongs to another browser`);
+    } catch (error) {
+      await client.close().catch(() => {});
+      throw error;
     }
-    return chrome;
+    return Object.assign(chrome, { endpoint, client });
   } catch (error) {
-    await stopChrome(chrome);
+    if (chrome) await stopChrome(chrome);
+    else if (!kept) await rm(profile, { recursive: true, force: true });
     throw error;
   }
 }
@@ -463,32 +330,35 @@ export async function stopChrome(
     close: () => Promise<unknown>;
   }
 ): Promise<void> {
-  if (chrome.running() && browser) {
+  const { child } = chrome;
+  if (!child.killed && browser) {
     // Chrome cancels asynchronously: closing before each download reports
     // "canceled" still meets the prompt. Wait for those events first.
-    const drained = downloadsDrained(chrome);
+    const drained = Promise.withResolvers<void>();
+    chrome.onDrained = drained.resolve;
+    if (!chrome.downloads.size) drained.resolve();
     await Promise.all(
       [...chrome.downloads].map((guid) =>
         browser.cancelDownload(guid).catch(() => {})
       )
     );
-    await Promise.race([drained, delay(2000, undefined, { ref: false })]);
-    await Promise.race([
+    await within(drained.promise, 2000);
+    await within(
       browser.close().catch(() => {}),
-      delay(3000, undefined, { ref: false }),
-    ]);
-    await Promise.race([chrome.exited, delay(5000, undefined, { ref: false })]);
+      3000
+    );
+    await within(child.exited, 5000);
   }
-  if (chrome.running()) {
-    chrome.child.kill("SIGTERM");
-    await Promise.race([chrome.exited, delay(3000, undefined, { ref: false })]);
-    if (chrome.running()) chrome.child.kill("SIGKILL");
-    await chrome.exited;
+  if (!child.killed) {
+    child.kill("SIGTERM");
+    await within(child.exited, 3000);
+    if (!child.killed) child.kill("SIGKILL");
+    await child.exited;
   }
   // A browser killed by a signal orphans its helpers, and a surviving one can
   // recreate the profile after rm. Puppeteer kills the group the same way.
   try {
-    if (chrome.child.pid) process.kill(-chrome.child.pid, "SIGKILL");
+    process.kill(-child.pid, "SIGKILL");
   } catch {}
   if (!chrome.kept) await rm(chrome.profile, { recursive: true, force: true });
 }

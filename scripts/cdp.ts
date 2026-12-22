@@ -85,6 +85,8 @@ export interface CdpClient extends DomainApi {
   /** Commands sent but not yet answered, for shutdown diagnostics. */
   unanswered(): string[];
   close(): Promise<void>;
+  /** Hands over the open socket, for a caller that relays raw CDP. */
+  release(): Bun.WebSocket;
 }
 
 interface Pending {
@@ -105,7 +107,7 @@ class Connection {
     this.url = ws.url;
     const { promise, resolve } = Promise.withResolvers<void>();
     this.closed = promise;
-    ws.addEventListener("message", (event) => this.receive(event.data));
+    ws.addEventListener("message", this.receive);
     ws.addEventListener("close", () => {
       const err = new CdpConnectionClosedError("CDP connection closed");
       for (const pending of this.pending.values()) pending.reject(err);
@@ -165,7 +167,12 @@ class Connection {
     clearTimeout(timer);
   }
 
-  private receive(data: unknown): void {
+  release(): Bun.WebSocket {
+    this.ws.removeEventListener("message", this.receive);
+    return this.ws;
+  }
+
+  private readonly receive = ({ data }: MessageEvent): void => {
     // Chrome sends CDP as text frames only.
     const message = JSON.parse(data as string) as {
       id?: number;
@@ -200,7 +207,7 @@ class Connection {
           );
         }
       }
-  }
+  };
 }
 
 /** Opens a CDP WebSocket. Bounded, because a wedged browser can accept TCP

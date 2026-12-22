@@ -1,8 +1,7 @@
-import { spawn } from "node:child_process";
 import { cp, lstat, mkdir, mkdtemp, readdir, rm } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { basename, join } from "node:path";
-import { type Chrome, launchBrowser, normalize } from "./chrome";
+import { type LaunchedChrome, launchBrowser, normalize } from "./chrome";
 
 // An Electron desktop app, such as Slack, driven over CDP. An app exposes CDP
 // only when launched with --remote-debugging-port, and apps now refuse that
@@ -156,10 +155,9 @@ function run([pid]) {
 
 function keepHidden(pid: number) {
   if (process.platform !== "darwin") return;
-  spawn(
-    "osascript",
-    ["-l", "JavaScript", "-e", HIDE_WHILE_RUNNING, String(pid)],
-    { stdio: "ignore", detached: true }
+  Bun.spawn(
+    ["osascript", "-l", "JavaScript", "-e", HIDE_WHILE_RUNNING, String(pid)],
+    { stdio: ["ignore", "ignore", "ignore"], detached: true }
   ).unref();
 }
 
@@ -167,10 +165,7 @@ function keepHidden(pid: number) {
  * Starts a hidden second instance of the app on a fresh copy of its profile,
  * with CDP on loopback. stopChrome closes it and removes the copy.
  */
-export async function launchApp(
-  app: ElectronApp,
-  options?: { keepSocket?: boolean }
-): Promise<Chrome> {
+export async function launchApp(app: ElectronApp): Promise<LaunchedChrome> {
   const profile = await mkdtemp(join(tmpdir(), "smart-cdp-app-"));
   try {
     await copyProfile(app.dataDir, profile);
@@ -182,7 +177,6 @@ export async function launchApp(
     name: app.name,
     binary: app.executable,
     profile,
-    keepSocket: options?.keepSocket,
     onSpawn: keepHidden,
   });
 }

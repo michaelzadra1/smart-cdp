@@ -1,11 +1,9 @@
-import { spawn } from "node:child_process";
-import { createHmac, randomUUID } from "node:crypto";
-import { chmod, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { chmod, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
 import type { Server, ServerWebSocket } from "bun";
-import { type ChromeProfile, chromeBinary } from "./chrome";
-import type { RelayConfig, RelayState, RelayStatus } from "./relay";
+import { type ChromeProfile, chromeBinary, within } from "./chrome";
+import { config, onShutdown, publish, stopping } from "./host";
+import type { RelayStatus } from "./relay";
 
 // A detached host for a --personal session: one tab in the user's own Chrome,
 // in the profile probe.ts names, driven through the extension in ../extension.
@@ -44,12 +42,10 @@ type Request =
   | { client: Socket; id: number | undefined }
   | { resolve: (message: Message) => void };
 
-const [statePath = "", rawConfig = "{}"] = process.argv.slice(2);
-const config = JSON.parse(rawConfig) as RelayConfig;
 const profile = config.personal as ChromeProfile;
 const idleMs = config.idleMs ?? 30 * 60 * 1000;
-const tabPath = `/smart-cdp/${randomUUID()}`;
-const probePath = `/${randomUUID()}`;
+const tabPath = `/smart-cdp/${crypto.randomUUID()}`;
+const probePath = `/${crypto.randomUUID()}`;
 const pending = new Map<number, Request>();
 const attached = Promise.withResolvers<string | undefined>();
 const extensionClosed = Promise.withResolvers<void>();
@@ -60,17 +56,14 @@ let queued: string[] = [];
 let ready = false;
 let tabReady = false;
 let idle: ReturnType<typeof setTimeout> | undefined;
-let stopping: Promise<never> | undefined;
 let nextId = 1;
 
 /** The secret the extension checks the host with, created on first use. */
 async function secret(): Promise<string> {
   try {
-    return (
-      JSON.parse(await readFile(SECRET_PATH, "utf8")) as { secret: string }
-    ).secret;
+    return (await Bun.file(SECRET_PATH).json()).secret;
   } catch {
-    const value = randomUUID();
+    const value = crypto.randomUUID();
     await writeFile(SECRET_PATH, JSON.stringify({ secret: value }), {
       mode: 0o600,
     });
@@ -124,35 +117,15 @@ async function prepareTab() {
 }
 
 // Ends what this host owns: its tab (the extension closes it), then itself.
-const shutdown = (error?: unknown) => {
-  stopping ??= (async () => {
-    clearTimeout(idle);
-    client?.close(1001, "Browser released");
-    const tab = extension;
-    if (tab && tab.readyState === WebSocket.OPEN) {
-      tab.send(JSON.stringify({ type: "close" }));
-      await Promise.race([
-        extensionClosed.promise,
-        delay(2000, undefined, { ref: false }),
-      ]);
-    }
-    if (error && process.send && process.connected) {
-      const { message, code, syscall } = error as NodeJS.ErrnoException;
-      await new Promise((resolve) =>
-        process.send?.(
-          { error: message ?? String(error), code, syscall },
-          undefined,
-          undefined,
-          resolve
-        )
-      );
-    }
-    server?.stop(true);
-    await rm(statePath, { force: true });
-    process.exit(error ? 1 : 0);
-  })();
-  return stopping;
-};
+const shutdown = onShutdown(async () => {
+  clearTimeout(idle);
+  client?.close(1001, "Browser released");
+  if (extension?.readyState === WebSocket.OPEN) {
+    extension.send(JSON.stringify({ type: "close" }));
+    await within(extensionClosed.promise, 2000);
+  }
+  server?.stop(true);
+});
 
 const armIdle = () => {
   clearTimeout(idle);
@@ -161,7 +134,7 @@ const armIdle = () => {
 
 async function fromExtension(socket: Socket, message: Message, key: string) {
   if (message.type === "hello") {
-    const proof = createHmac("sha256", key)
+    const proof = new Bun.CryptoHasher("sha256", key)
       .update(`${message.challenge}:${tabPath.split("/").pop()}`)
       .digest("hex");
     return socket.send(
@@ -210,11 +183,6 @@ async function fromExtension(socket: Socket, message: Message, key: string) {
       })
     );
 }
-
-for (const signal of ["SIGINT", "SIGTERM"] as const)
-  process.once(signal, () => void shutdown());
-process.on("uncaughtException", (error) => void shutdown(error));
-process.on("unhandledRejection", (error) => void shutdown(error));
 
 try {
   const key = await secret();
@@ -295,10 +263,9 @@ try {
   const url = `http://127.0.0.1:${server.port}${tabPath}`;
   // A running Chrome hands the URL to its open instance and this process
   // exits; a closed one starts here, detached, so it outlives the host.
-  spawn(
-    await chromeBinary(),
-    [`--profile-directory=${profile.directory}`, url],
-    { detached: true, stdio: "ignore" }
+  Bun.spawn(
+    [await chromeBinary(), `--profile-directory=${profile.directory}`, url],
+    { detached: true, stdio: ["ignore", "ignore", "ignore"] }
   ).unref();
   const timeout = setTimeout(
     () =>
@@ -311,7 +278,7 @@ try {
     ATTACH_TIMEOUT_MS
   );
   const targetId = await attached.promise.finally(() => clearTimeout(timeout));
-  const state: RelayState = {
+  await publish({
     pid: process.pid,
     url: `ws://127.0.0.1:${server.port}${probePath}`,
     session: config.session,
@@ -319,11 +286,7 @@ try {
     personal: profile,
     sessionId: ROOT_SESSION,
     idleMs,
-  };
-  await writeFile(`${statePath}.tmp`, JSON.stringify(state), { mode: 0o600 });
-  await rename(`${statePath}.tmp`, statePath);
-  process.send?.({ state });
-  process.disconnect?.();
+  });
 } catch (error) {
   await shutdown(error);
 }
