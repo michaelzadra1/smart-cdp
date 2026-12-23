@@ -17,6 +17,7 @@ import {
   DEFAULT_PROFILE,
   type LaunchedChrome,
   launchChrome,
+  listChromeProfiles,
   normalize,
   profileDownloads,
   stopChrome,
@@ -40,6 +41,7 @@ import {
 } from "./in-page";
 import {
   clickPointInPage,
+  moveTo,
   type Point,
   press,
   pressAt,
@@ -100,6 +102,12 @@ export type Click = <A extends unknown[]>(
     | ((...args: A) => Element | null | undefined),
   options?: ClickOptions<A>
 ) => Promise<void>;
+
+/**
+ * Waits for the element (CSS selector, `{ text, selector? }` matcher, viewport
+ * `{ x, y }` point, or finder function), then moves the pointer to it with trusted CDP mouse input.
+ */
+export type Hover = Click;
 
 type SettleOptions = {
   quietMs?: number;
@@ -230,15 +238,17 @@ type ViewportOptions = {
   mobile?: boolean;
 };
 
-/** Sets viewport dimensions via Emulation.setDeviceMetricsOverride. */
+/** Sets viewport dimensions via Emulation.setDeviceMetricsOverride, or clears it when passed null. */
 export type SetViewport = {
   (width: number, height: number, options?: ViewportOptions): Promise<void>;
-  (options: { width: number; height: number } & ViewportOptions): Promise<void>;
+  (
+    options: ({ width: number; height: number } & ViewportOptions) | null
+  ): Promise<void>;
 };
 
-type CaptureErrorsOptions = { warnings?: boolean };
+type CaptureErrorsOptions = { warnings?: boolean; network?: boolean };
 
-/** Opt-in: enables Runtime and collects uncaught page exceptions + console errors into the returned array. */
+/** Opt-in: enables Runtime and collects uncaught page exceptions + console errors (plus optional warnings/HTTP >=400 network failures) into the returned array. */
 export type CaptureErrors = (
   options?: CaptureErrorsOptions
 ) => Promise<string[]>;
@@ -261,9 +271,11 @@ export type PageContext = {
   setViewport: SetViewport;
   captureErrors: CaptureErrors;
   click: Click;
+  hover: Hover;
   fill: Fill;
   type: (text: string, options?: TypeOptions) => Promise<void>;
   press: (key: string) => Promise<void>;
+  sleep: (ms: number) => Promise<void>;
   clickRecaptchaCheckbox: () => Promise<boolean>;
   clickTurnstileCheckbox: () => Promise<boolean>;
   holdPressAndHoldButton: () => Promise<PressAndHoldResult | false>;
@@ -276,7 +288,6 @@ export type WithTab = <T>(fn: (tab: PageContext) => Promise<T>) => Promise<T>;
 export type ProbeContext = PageContext & {
   cdp: CdpClient;
   withTab: WithTab;
-  sleep: (ms: number) => Promise<void>;
 };
 
 export type Probe<T = unknown> = (context: ProbeContext) => Promise<T>;
@@ -296,7 +307,7 @@ const SNAPSHOT_OPTIONS = ["selector", "maxText", "maxElements"];
 const SCROLL_OPTIONS = ["x", "y", "to", "selector"];
 const VIEWPORT_OPTIONS = ["width", "height", "deviceScaleFactor", "mobile"];
 const VIEWPORT_EXTRA_OPTIONS = ["deviceScaleFactor", "mobile"];
-const CAPTURE_ERRORS_OPTIONS = ["warnings"];
+const CAPTURE_ERRORS_OPTIONS = ["warnings", "network"];
 const TYPE_OPTIONS = ["fast", "human"];
 const FILL_OPTIONS = [
   "args",
@@ -357,6 +368,7 @@ const usage = `Usage: bun <skill>/scripts/probe.ts [options] < probe.js
   --personal-profile <name>  --personal in another of your Chrome profiles, as
                          its profile menu labels it ("Alex (Work)", "Work") or
                          by directory ("Profile 2")
+  --list-profiles        Print available local Chrome profiles as JSON and exit
   --background           With a --personal claim: give focus back to the tab
                          the user was on, and drive this one behind it
   --app <name>           Read an Electron desktop app such as Slack: a hidden copy
@@ -378,7 +390,7 @@ stdin and --eval take an async JavaScript function body. --file paths resolve fr
 type a --file probe with the ProbeContext type exported by probe.ts.
 Context: { cdp, send, on, sessionId, targetId, evaluate, goto, settle, waitFor,
   waitForResponse, snapshot, scroll, screenshot, download, setViewport,
-  captureErrors, click, fill, type, press, withTab, sleep,
+  captureErrors, click, hover, fill, type, press, withTab, sleep,
   clickRecaptchaCheckbox, clickTurnstileCheckbox, holdPressAndHoldButton }
 send(method, params) addresses the bound page. on(event, fn) subscribes to a
   page-scoped CDP event (returns unsubscribe; cleans up on exit; Network and Page
@@ -402,16 +414,20 @@ by a relative pixel delta (e.g. scroll(600)) or to "top"/"bottom", and returns
 { x, y, width, height, atBottom }.
 screenshot(path, { fullPage }) saves a .png, .jpg or .webp, creating its folder,
 and returns its path.
-setViewport(width, height, { deviceScaleFactor = 1, mobile = false }) or
-setViewport({ width, height, deviceScaleFactor, mobile }) sets viewport metrics.
-captureErrors({ warnings = false }) opts into Runtime.enable and returns a live
-string[] of uncaught exceptions and console errors (plus warnings if requested).
+setViewport(width, height, { deviceScaleFactor = 1, mobile = false }),
+setViewport({ width, height, deviceScaleFactor, mobile }), or setViewport(null)
+sets or clears viewport metrics.
+captureErrors({ warnings = false, network = false }) opts into Runtime.enable
+and returns a live string[] of uncaught exceptions and console errors (plus
+warnings and HTTP >=400 / failed network requests when requested).
 waitFor(fn, { args, timeoutMs = 15000, intervalMs = 250 }) returns fn's first truthy
 value (true for a matched DOM node), event-driven on DOM/page changes with host
 fallback; survives redirects.
-click(selector | { x, y } | fn, { args, timeoutMs = 10000, intervalMs = 150, human })
+click(selector | { text, selector? } | { x, y } | fn, { args, timeoutMs = 10000, intervalMs = 150, human })
 waits event-driven until visible and uncovered (or presses viewport { x, y }),
 then sends trusted mouse input (human: true moves along a curved pointer path).
+hover(selector | { text, selector? } | { x, y } | fn, { args, timeoutMs = 10000, intervalMs = 150, human })
+moves the pointer to the target without pressing.
 fill(selector | fn, text, { args, timeoutMs, fast, human, clear }) clicks, clears with
 trusted Meta+a + Backspace, and types text.
 type(text, { fast, human }) sends trusted keystrokes (fast: true uses instant
@@ -442,6 +458,7 @@ function readArgs(args: string[]) {
         once: { type: "boolean" },
         personal: { type: "boolean" },
         "personal-profile": { type: "string" },
+        "list-profiles": { type: "boolean" },
         background: { type: "boolean" },
         app: { type: "string" },
         "timeout-ms": { type: "string", default: "120000" },
@@ -478,6 +495,14 @@ export function parseOptions(args: string[]) {
   const timeout = Number(values["timeout-ms"]);
   if (!Number.isSafeInteger(timeout) || timeout <= 0 || timeout > 2147483647) {
     throw new Error("--timeout-ms must be a positive timer-safe integer");
+  }
+  if (values["list-profiles"]) {
+    if (
+      Object.keys(values).some(
+        (key) => !["list-profiles", "timeout-ms"].includes(key)
+      )
+    )
+      throw new Error("--list-profiles takes no other options");
   }
   if (values["end-session"] !== undefined) {
     validSessionName(values["end-session"]);
@@ -1554,22 +1579,43 @@ export async function runProbe<T = unknown>(
           throw new Error(
             `goto: unknown wait ${JSON.stringify(wait)}; use "settle", "dom", "load" or "none"`
           );
+        const navTimeoutMs = opts.timeoutMs ?? 30000;
+        const deadline = Date.now() + navTimeoutMs;
+        const timedOut = Symbol("timedOut");
         const { promise: fired, resolve: fire } =
           Promise.withResolvers<boolean>();
         const offs = [on("Page.loadEventFired", () => fire(true))];
         if (wait === "dom")
           offs.push(on("Page.domContentEventFired", () => fire(true)));
         try {
-          const navigation = await send("Page.navigate", { url });
+          const navigation = await within(
+            send("Page.navigate", { url }),
+            navTimeoutMs,
+            timedOut
+          );
+          if (navigation === timedOut) {
+            await within(
+              send("Page.stopLoading").catch(() => {}),
+              500
+            );
+            throw new Error(`goto ${url} timed out after ${navTimeoutMs}ms`);
+          }
           if (navigation.errorText)
             throw new Error(`goto ${url}: ${navigation.errorText}`);
           const { loaderId } = navigation;
+          const remaining =
+            opts.timeoutMs !== undefined
+              ? Math.max(deadline - Date.now(), 0)
+              : undefined;
           const settled =
             wait === "settle"
-              ? await settle(settleOpts)
+              ? await settle(
+                  remaining !== undefined
+                    ? { ...settleOpts, timeoutMs: remaining }
+                    : settleOpts
+                )
               : wait !== "none" &&
-                (!loaderId ||
-                  (await within(fired, opts.timeoutMs ?? 15000, false)));
+                (!loaderId || (await within(fired, remaining ?? 15000, false)));
           return {
             url: await evaluateValue(() => location.href, []).catch(pageUrl),
             status: network.status(loaderId),
@@ -1703,10 +1749,17 @@ export async function runProbe<T = unknown>(
         }
       };
       const setViewport: SetViewport = async (
-        first: number | ({ width: number; height: number } & ViewportOptions),
+        first:
+          | number
+          | ({ width: number; height: number } & ViewportOptions)
+          | null,
         second?: number,
         third?: ViewportOptions
       ) => {
+        if (first === null) {
+          await send("Emulation.clearDeviceMetricsOverride");
+          return;
+        }
         let width: number;
         let height: number;
         let deviceScaleFactor = 1;
@@ -1773,9 +1826,54 @@ export async function runProbe<T = unknown>(
             );
           }
         });
+        if (opts.network) {
+          const reqMeta = new Map<string, { url: string; method: string }>();
+          on("Network.requestWillBeSent", ({ requestId, request }) => {
+            reqMeta.set(requestId, {
+              url: request.url,
+              method: request.method,
+            });
+          });
+          on("Network.responseReceived", ({ requestId, response }) => {
+            if (response.status >= 400) {
+              const method = reqMeta.get(requestId)?.method;
+              errors.push(
+                `[HTTP ${response.status}] ${method ? `${method} ` : ""}${response.url}`.slice(
+                  0,
+                  500
+                )
+              );
+            }
+          });
+          on("Network.loadingFinished", ({ requestId }) => {
+            reqMeta.delete(requestId);
+          });
+          on(
+            "Network.loadingFailed",
+            ({ requestId, errorText: err, canceled }) => {
+              const req = reqMeta.get(requestId);
+              reqMeta.delete(requestId);
+              if (canceled) return;
+              errors.push(
+                `[network] ${req ? `${req.method} ${req.url}` : requestId}: ${err || "failed"}`.slice(
+                  0,
+                  500
+                )
+              );
+            }
+          );
+        }
         return errors;
       };
-      const click: Click = async (target, opts = {}) => {
+      const resolvePointerTarget = async <A extends unknown[]>(
+        action: "click" | "hover",
+        target:
+          | string
+          | ClickPoint
+          | ClickText
+          | ((...args: A) => Element | null | undefined),
+        opts: ClickOptions<A>
+      ): Promise<{ point: Point; human?: boolean }> => {
         if (
           typeof target === "object" &&
           target !== null &&
@@ -1784,9 +1882,9 @@ export async function runProbe<T = unknown>(
         ) {
           if ("text" in target)
             throw new TypeError(
-              "click target cannot combine { x, y } coordinates with { text }"
+              `${action} target cannot combine { x, y } coordinates with { text }`
             );
-          knownOptions("click", opts, CLICK_POINT_OPTIONS);
+          knownOptions(action, opts, CLICK_POINT_OPTIONS);
           if (
             typeof target.x !== "number" ||
             !Number.isFinite(target.x) ||
@@ -1794,17 +1892,12 @@ export async function runProbe<T = unknown>(
             !Number.isFinite(target.y)
           )
             throw new TypeError(
-              "click({ x, y }) expects finite numeric coordinates"
+              `${action}({ x, y }) expects finite numeric coordinates`
             );
-          const pressOpts = opts.human
-            ? { human: true, from: pointer }
-            : undefined;
-          pointer = await pressAt(
-            send,
-            { x: target.x, y: target.y },
-            pressOpts
-          );
-          return;
+          return {
+            point: { x: target.x, y: target.y },
+            human: opts.human,
+          };
         }
         const isTextTarget =
           typeof target === "object" && target !== null && "text" in target;
@@ -1814,7 +1907,7 @@ export async function runProbe<T = unknown>(
           !isTextTarget
         )
           throw new TypeError(
-            `click expects a CSS selector string, { text, selector? }, { x, y } point, or finder function, got ${typeof target}`
+            `${action} expects a CSS selector string, { text, selector? }, { x, y } point, or finder function, got ${typeof target}`
           );
         let find: Finder;
         let args: unknown[];
@@ -1822,17 +1915,17 @@ export async function runProbe<T = unknown>(
         let human: boolean | undefined;
         let pollOpts: PollOptions<unknown[]>;
         if (isTextTarget) {
-          knownOptions("click target", target, CLICK_TEXT_TARGET_KEYS);
-          knownOptions("click", opts, CLICK_TEXT_OPTIONS);
+          knownOptions(`${action} target`, target, CLICK_TEXT_TARGET_KEYS);
+          knownOptions(action, opts, CLICK_TEXT_OPTIONS);
           ({ human, ...pollOpts } = opts);
           const { text, selector } = target as ClickText;
           const isRegex = text instanceof RegExp;
           if (!isRegex && (typeof text !== "string" || !text.trim()))
             throw new TypeError(
-              "click({ text }) expects a non-empty string or RegExp"
+              `${action}({ text }) expects a non-empty string or RegExp`
             );
           if (selector !== undefined && typeof selector !== "string")
-            throw new TypeError("click({ selector }) expects a string");
+            throw new TypeError(`${action}({ selector }) expects a string`);
           find = findByTextInPage as Finder;
           args = isRegex
             ? [text.source, true, text.flags, selector ?? null]
@@ -1842,7 +1935,7 @@ export async function runProbe<T = unknown>(
             ? `{ text: ${textDesc}, selector: ${JSON.stringify(selector)} }`
             : `{ text: ${textDesc} }`;
         } else {
-          knownOptions("click", opts, CLICK_OPTIONS);
+          knownOptions(action, opts, CLICK_OPTIONS);
           ({ human, ...pollOpts } = opts);
           if (typeof target === "string") {
             find = ((selector: string) => {
@@ -1889,7 +1982,7 @@ export async function runProbe<T = unknown>(
               ),
               (stopped) =>
                 poll(
-                  "click",
+                  action,
                   checkPoint,
                   isPoint,
                   async (value, error) => {
@@ -1906,9 +1999,29 @@ export async function runProbe<T = unknown>(
                   lastError
                 )
             );
+        return { point: point as Point, human };
+      };
+      const click: Click = async (target, opts = {}) => {
+        const { point, human } = await resolvePointerTarget(
+          "click",
+          target,
+          opts
+        );
         pointer = await pressAt(
           send,
-          point as Point,
+          point,
+          human ? { human, from: pointer } : undefined
+        );
+      };
+      const hover: Hover = async (target, opts = {}) => {
+        const { point, human } = await resolvePointerTarget(
+          "hover",
+          target,
+          opts
+        );
+        pointer = await moveTo(
+          send,
+          point,
           human ? { human, from: pointer } : undefined
         );
       };
@@ -1924,6 +2037,11 @@ export async function runProbe<T = unknown>(
         }
         if (value)
           await type(send, value, fast || human ? { fast, human } : undefined);
+      };
+      const sleep = async (ms: number) => {
+        if (!Number.isFinite(ms) || ms < 0 || ms > 2147483647)
+          throw new Error("sleep: ms must be a non-negative timer-safe number");
+        await delay(ms);
       };
       const page: PageContext = {
         send,
@@ -1942,12 +2060,14 @@ export async function runProbe<T = unknown>(
         setViewport,
         captureErrors,
         click,
+        hover,
         fill,
         type: (text, typeOptions) => {
           if (typeOptions) knownOptions("type", typeOptions, TYPE_OPTIONS);
           return type(send, text, typeOptions);
         },
         press: (key) => press(send, key),
+        sleep,
         clickRecaptchaCheckbox: () =>
           clickRecaptchaCheckbox({ send, evaluate }),
         clickTurnstileCheckbox: () =>
@@ -1987,16 +2107,10 @@ export async function runProbe<T = unknown>(
         await closeTab(client, tab);
       }
     };
-    const sleep = async (ms: number) => {
-      if (!Number.isFinite(ms) || ms < 0 || ms > 2147483647)
-        throw new Error("sleep: ms must be a non-negative timer-safe number");
-      await delay(ms);
-    };
     const context: ProbeContext = {
       cdp: client,
       ...main.page,
       withTab,
-      sleep,
     };
     let run: Probe<T>;
     if (typeof snippet === "string") {
@@ -2072,6 +2186,10 @@ async function main() {
   const options = parseOptions(process.argv.slice(2));
   if (options.help) {
     console.log(usage);
+    return;
+  }
+  if (options["list-profiles"]) {
+    console.log(JSON.stringify(await listChromeProfiles()));
     return;
   }
   if (options["end-session"]) return release(options["end-session"]);

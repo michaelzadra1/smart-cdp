@@ -92,9 +92,13 @@ export interface CdpClient extends DomainApi {
 interface Pending {
   label: string;
   method: string;
+  browserLevel: boolean;
   resolve: (result: unknown) => void;
   reject: (err: Error) => void;
 }
+
+const PAGE_DOMAIN =
+  /^(?:Page|Runtime|Network|DOM|Input|Emulation|Fetch|CSS|Overlay|Log|IO)\./;
 
 class Connection {
   private nextId = 1;
@@ -132,7 +136,13 @@ class Connection {
     const id = this.nextId++;
     const label = sessionId ? `${method} (session ${sessionId})` : method;
     const { promise, resolve, reject } = Promise.withResolvers<unknown>();
-    this.pending.set(id, { label, method, resolve, reject });
+    this.pending.set(id, {
+      label,
+      method,
+      browserLevel: !sessionId,
+      resolve,
+      reject,
+    });
     this.ws.send(JSON.stringify({ id, method, params, sessionId }));
     return promise;
   }
@@ -188,8 +198,14 @@ class Connection {
       this.pending.delete(message.id);
       if (message.error) {
         const { code, message: text, data: detail } = message.error;
+        const hint =
+          pending.browserLevel &&
+          code === -32601 &&
+          PAGE_DOMAIN.test(pending.method)
+            ? " (browser-level cdp has no page session — use page-scoped send(...) or pass sessionId as cdp.send's 3rd arg)"
+            : "";
         pending.reject(
-          new CdpProtocolError(pending.method, code, text, detail)
+          new CdpProtocolError(pending.method, code, `${text}${hint}`, detail)
         );
       } else pending.resolve(message.result ?? {});
       return;

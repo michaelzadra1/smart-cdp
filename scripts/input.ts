@@ -50,6 +50,42 @@ export function mousePath(
   });
 }
 
+/** Moves the pointer to the point, forcing a first frame if unpainted. */
+export async function moveTo(
+  send: Send,
+  { x, y, unpainted }: Point,
+  options?: { human?: boolean; from?: { x: number; y: number } }
+): Promise<{ x: number; y: number }> {
+  const needsFrame =
+    unpainted ??
+    Boolean(
+      (
+        await send("Runtime.evaluate", {
+          expression: inPageCall(unpaintedInPage),
+          returnByValue: true,
+        }).catch(() => undefined)
+      )?.result.value
+    );
+  if (needsFrame) await forceFrame(send);
+  if (options?.human) {
+    const from = options.from ?? {
+      x: 200 + Math.random() * 400,
+      y: 150 + Math.random() * 250,
+    };
+    for (const step of mousePath(from, { x, y })) {
+      await send("Input.dispatchMouseEvent", {
+        type: "mouseMoved",
+        x: step.x,
+        y: step.y,
+      });
+      await pause(8, 12);
+    }
+    return { x, y };
+  }
+  await send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
+  return { x, y };
+}
+
 /** Moves to the point and presses the left button there, as a person does. */
 export async function pressAt(
   send: Send,

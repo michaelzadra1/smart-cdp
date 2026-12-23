@@ -19,8 +19,9 @@ with `CdpConnectionClosedError`.
 
 ## Navigate and extract
 
-`goto(url, { wait = "settle", quietMs, timeoutMs })` sends `Page.navigate`,
-throws on `errorText`, then waits event-driven:
+`goto(url, { wait = "settle", quietMs, timeoutMs })` sends `Page.navigate`
+(bounded by `timeoutMs`, 30 s default; sends `Page.stopLoading` and throws on
+timeout), throws on `errorText`, then waits event-driven:
 
 - `"settle"` (default): calls `settle()` — waits for parsed DOM and no tracked
   request in flight for `quietMs` (300 ms), up to `timeoutMs` (5 s). Streaming
@@ -115,7 +116,8 @@ const offResp = on("Network.responseReceived", ({ requestId, response }) => {
 });
 const offFin = on("Network.loadingFinished", ({ requestId }) => completed.add(requestId));
 // Navigate and wait for the specific application response here.
-// For each matching completed request:
+// Fetch bodies AFTER waiting (not inside an `async` `on(...)` listener, which
+// can leave unanswered `Network.getResponseBody` calls at shutdown):
 // const body = await send("Network.getResponseBody", { requestId });
 // Decode body.body with Buffer.from(body.body, "base64") if body.base64Encoded.
 // Call offResp() / offFin() in finally when continuing with other work.
@@ -137,23 +139,37 @@ return await screenshot("/absolute/task/path/page.png"); // or { fullPage: true 
 
 The extension picks the format. For a clip or a quality setting, send
 `Page.captureScreenshot` yourself. Inspect the screenshot before acting on
-visual controls. Input coordinates are viewport CSS pixels, not necessarily
-image pixels. `click`, `fill`, `type`, `press` and `scroll` cover presses,
+visual controls. Input coordinates are viewport CSS pixels, not necessarily image pixels.
+`click`, `hover`, `fill`, `type`, `press` and `scroll` cover presses, hovers,
 typing and scrolling. Use `scroll()` instead of `Input.dispatchMouseEvent`
 `mouseWheel` or `evaluate(() => window.scrollBy(...))` in background tabs
 (`withTab`, `--background`): Chrome hangs `mouseWheel` and unresolved
-`scroll-behavior: smooth` Promises in hidden tabs. For a hover or drag, measure
-visible bounds and send `mouseMoved`, `mousePressed` and `mouseReleased`
-through `send("Input.dispatchMouseEvent", ...)`, then inspect the actual
-resulting state.
+`scroll-behavior: smooth` Promises in hidden tabs. For a drag, measure visible
+bounds and send `mouseMoved`, `mousePressed` and `mouseReleased` through
+`send("Input.dispatchMouseEvent", ...)`, then inspect the actual resulting
+state.
+
+On macOS, clicking a native `<select>` opens an OS popup menu outside CDP's
+keyboard pipeline (so `ArrowDown`/`Enter` do nothing while it is open). Press
+`Escape` right after clicking to dismiss the popup while keeping focus on the
+`<select>`, then `type()` the option's starting text (or send `ArrowDown` /
+`ArrowUp`) to pick an option with trusted input.
 
 To review a layout at another size, call
 `setViewport(width, height, { deviceScaleFactor, mobile })` (which wraps
-`Emulation.setDeviceMetricsOverride`) and `Emulation.setTouchEmulationEnabled`
-for pointer emulation, then take a viewport `screenshot`, not a full-page one,
-so the image matches that viewport. Width and pointer are independent: a narrow
-desktop window still has a mouse, so check touch and hover affordances in all
-four width × pointer combinations.
+`Emulation.setDeviceMetricsOverride`; pass `setViewport(null)` to clear the
+override on persistent or `--personal` tabs) and
+`Emulation.setTouchEmulationEnabled` for pointer emulation, then take a
+viewport `screenshot`, not a full-page one, so the image matches that viewport.
+Width and pointer are independent: a narrow desktop window still has a mouse,
+so check touch and hover affordances in all four width × pointer combinations.
+
+To save the current page as a PDF, call
+`const { data } = await send("Page.printToPDF", { printBackground: true })` and
+write `Buffer.from(data, "base64")` with `Bun.write`. On print-view URLs that
+auto-call `window.print()` (which makes `Page.printToPDF` fail with
+`Page is already being printed`), suppress the dialog before `goto()` with
+`await send("Page.addScriptToEvaluateOnNewDocument", { source: "window.print = () => {};" })`.
 
 To upload a file without popping a native OS file picker, enable
 `Page.setInterceptFileChooserDialog({ enabled: true })` before clicking the

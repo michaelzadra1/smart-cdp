@@ -95,9 +95,10 @@ Add `--personal` to the claiming probe and every later probe in the session.
 When the user names a profile, claim with `--personal-profile "<what they
 said>"`. It matches Chrome's profile-menu label ("Alex (Work)", also written
 "Alex Work"), the profile's own name ("Work") or its directory ("Profile 2"),
-ignoring case and punctuation, so pass their words through. An unknown name
-fails and lists every profile with its label and directory: pick the one they
-meant, or ask when it is unclear. `--personal-profile` implies `--personal`,
+ignoring case and punctuation, so pass their words through. Run
+`--list-profiles` to print available profiles as JSON without launching Chrome;
+an unknown name also fails and lists every profile with its label and directory:
+pick the one they meant, or ask when it is unclear. `--personal-profile` implies `--personal`,
 and later probes in the session need only `--personal`, even after the tab
 closed: a session name keeps its profile.
 

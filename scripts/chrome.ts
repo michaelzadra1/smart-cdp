@@ -93,6 +93,42 @@ export const normalize = (label: string) =>
     .replace(/[^a-z0-9]+/g, " ")
     .trim();
 
+async function readChromeProfiles(userDataDir = CHROME_USER_DATA_DIR) {
+  const path = join(userDataDir, "Local State");
+  type Info = { name?: string; gaia_given_name?: string };
+  let cache: Record<string, Info>;
+  try {
+    cache = (await Bun.file(path).json()).profile.info_cache;
+  } catch (cause) {
+    throw new Error(
+      `Cannot read Chrome's profile list in ${path}. Use an explicit directory such as "Profile 2" instead of a profile name.`,
+      { cause }
+    );
+  }
+  return Object.entries(cache).map(([directory, info]) => {
+    const name = info.name ?? directory;
+    // Chrome's menu shows a signed-in profile as "<given name> (<name>)".
+    const label = info.gaia_given_name
+      ? `${info.gaia_given_name} (${name})`
+      : name;
+    return {
+      directory,
+      name: label,
+      matches: [label, name, directory].map(normalize),
+    };
+  });
+}
+
+/** Lists all Chrome profiles (menu label + directory) from Local State. */
+export async function listChromeProfiles(
+  userDataDir = CHROME_USER_DATA_DIR
+): Promise<ChromeProfile[]> {
+  return (await readChromeProfiles(userDataDir)).map(({ directory, name }) => ({
+    directory,
+    name,
+  }));
+}
+
 /**
  * Finds one of the user's Chrome profiles however they name it: the label in
  * Chrome's profile menu ("Alex (Work)", or "Alex Work"), the profile's own
@@ -105,29 +141,7 @@ export async function chromeProfile(
   // Explicit directories need no access to Chrome's protected app-data files.
   if (/^(?:Default|Profile [1-9]\d*)$/.test(wanted))
     return { directory: wanted, name: wanted };
-  const path = join(userDataDir, "Local State");
-  type Info = { name?: string; gaia_given_name?: string };
-  let cache: Record<string, Info>;
-  try {
-    cache = (await Bun.file(path).json()).profile.info_cache;
-  } catch (cause) {
-    throw new Error(
-      `Cannot read Chrome's profile list in ${path}. Use an explicit directory such as "Profile 2" instead of a profile name.`,
-      { cause }
-    );
-  }
-  const profiles = Object.entries(cache).map(([directory, info]) => {
-    const name = info.name ?? directory;
-    // Chrome's menu shows a signed-in profile as "<given name> (<name>)".
-    const label = info.gaia_given_name
-      ? `${info.gaia_given_name} (${name})`
-      : name;
-    return {
-      directory,
-      name: label,
-      matches: [label, name, directory].map(normalize),
-    };
-  });
+  const profiles = await readChromeProfiles(userDataDir);
   const wantedNorm = normalize(wanted);
   const found = profiles.find(({ matches }) => matches.includes(wantedNorm));
   if (found) return { directory: found.directory, name: found.name };

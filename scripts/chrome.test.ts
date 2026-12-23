@@ -3,7 +3,12 @@ import { access, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { type Chrome, chromeProfile, stopChrome } from "./chrome";
+import {
+  type Chrome,
+  chromeProfile,
+  listChromeProfiles,
+  stopChrome,
+} from "./chrome";
 
 test("explicit Chrome directories work when Chrome's profile list is unreadable", async () => {
   const unreadable = "/nonexistent/chrome-user-data";
@@ -31,6 +36,11 @@ test("a profile matches its menu label, its own name or its directory", async ()
         },
       })
     );
+    expect(await listChromeProfiles(userData)).toEqual([
+      { directory: "Default", name: "Alex (Personal)" },
+      { directory: "Profile 2", name: "Alex (Work)" },
+      { directory: "Profile 3", name: "Side Projects" },
+    ]);
     const side = { directory: "Profile 3", name: "Side Projects" };
     for (const wanted of ["side projects", "Side-Projects", "profile 3"])
       expect(await chromeProfile(wanted, userData)).toEqual(side);

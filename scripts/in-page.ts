@@ -486,12 +486,16 @@ export function snapshotInPage(
       }
     }
 
-    const labelText = (
-      el.getAttribute("aria-label") || extractVisibleText(el, 80).text
-    )
-      .replace(/\s+/g, " ")
-      .trim()
-      .slice(0, 80);
+    let rawLabel = el.getAttribute("aria-label") || "";
+    if (!rawLabel && tag === "select") {
+      const assoc = el.id
+        ? document.querySelector(`label[for="${CSS.escape(el.id)}"]`)
+        : null;
+      if (assoc) rawLabel = extractVisibleText(assoc, 80).text;
+    } else if (!rawLabel) {
+      rawLabel = extractVisibleText(el, 80).text;
+    }
+    const labelText = rawLabel.replace(/\s+/g, " ").trim().slice(0, 80);
     if (labelText) entry.text = labelText;
 
     elements.push(entry);
@@ -604,6 +608,54 @@ export function findByTextInPage(
   let bestRank = 9;
   let bestLen = 0;
 
+  const score = (text: string, aria: string) => {
+    let rank = 9;
+    let matchLen = 0;
+    if (re) {
+      if (text && re.test(text)) {
+        rank = 1;
+        matchLen = text.length;
+      } else if (aria && re.test(aria)) {
+        rank = 1;
+        matchLen = aria.length;
+      }
+    } else {
+      if (text === want || aria === want) {
+        rank = 1;
+        matchLen = want.length;
+      } else if (
+        text.toLowerCase() === wantLower ||
+        aria.toLowerCase() === wantLower
+      ) {
+        rank = 2;
+        matchLen = want.length;
+      } else if (
+        wantLower &&
+        (text.toLowerCase().includes(wantLower) ||
+          aria.toLowerCase().includes(wantLower))
+      ) {
+        rank = 3;
+        matchLen = text.toLowerCase().includes(wantLower)
+          ? text.length
+          : aria.length;
+      }
+    }
+    return rank < 9 ? { rank, matchLen } : null;
+  };
+
+  const consider = (el: Element, rank: number, matchLen: number) => {
+    if (
+      !best ||
+      rank < bestRank ||
+      (rank === bestRank &&
+        (matchLen < bestLen || (matchLen === bestLen && best.contains(el))))
+    ) {
+      best = el;
+      bestRank = rank;
+      bestLen = matchLen;
+    }
+  };
+
   for (const doc of docs) {
     for (const el of doc.querySelectorAll(query)) {
       if (!isVisible(el)) continue;
@@ -613,47 +665,60 @@ export function findByTextInPage(
           (el.tagName === "INPUT" ? (el as HTMLInputElement).value : "") ||
           ""
       );
-      let rank = 9;
-      let matchLen = 0;
-      if (re) {
-        if (text && re.test(text)) {
-          rank = 1;
-          matchLen = text.length;
-        } else if (aria && re.test(aria)) {
-          rank = 1;
-          matchLen = aria.length;
-        }
-      } else {
-        if (text === want || aria === want) {
-          rank = 1;
-          matchLen = want.length;
-        } else if (
-          text.toLowerCase() === wantLower ||
-          aria.toLowerCase() === wantLower
-        ) {
-          rank = 2;
-          matchLen = want.length;
-        } else if (
-          wantLower &&
-          (text.toLowerCase().includes(wantLower) ||
-            aria.toLowerCase().includes(wantLower))
-        ) {
-          rank = 3;
-          matchLen = text.toLowerCase().includes(wantLower)
-            ? text.length
-            : aria.length;
-        }
-      }
-      if (
-        rank < 9 &&
-        (!best || rank < bestRank || (rank === bestRank && matchLen < bestLen))
-      ) {
-        best = el;
-        bestRank = rank;
-        bestLen = matchLen;
+      const hit = score(text, aria);
+      if (hit) consider(el, hit.rank, hit.matchLen);
+    }
+  }
+
+  // Fallback for non-semantic clickable elements (e.g. cursor:pointer cards/rows,
+  // tabindex, onclick, or custom ARIA roles) when no semantic control matched.
+  if (!best && !selector) {
+    const skipTags = new Set([
+      "SCRIPT",
+      "STYLE",
+      "NOSCRIPT",
+      "TEMPLATE",
+      "SVG",
+      "PATH",
+      "G",
+      "RECT",
+      "CIRCLE",
+      "LINE",
+      "POLYGON",
+      "POLYLINE",
+      "DEFS",
+      "USE",
+      "HTML",
+      "HEAD",
+      "BODY",
+      "IFRAME",
+    ]);
+    const maxLen = Math.max(500, want.length * 3);
+    for (const doc of docs) {
+      const root = doc.body ?? doc.documentElement;
+      if (!root) continue;
+      for (const el of root.querySelectorAll("*")) {
+        if (skipTags.has(el.tagName.toUpperCase())) continue;
+        const aria = norm(el.getAttribute("aria-label") || "");
+        const raw = el.textContent || "";
+        if (!aria && (!raw || raw.length > maxLen)) continue;
+        const text = raw.length <= maxLen ? norm(raw) : "";
+        const hit = score(text, aria);
+        if (!hit) continue;
+        if (!isVisible(el)) continue;
+        const win = el.ownerDocument?.defaultView ?? window;
+        const interactive =
+          win.getComputedStyle(el).cursor === "pointer" ||
+          el.hasAttribute("onclick") ||
+          (el.hasAttribute("tabindex") &&
+            el.getAttribute("tabindex") !== "-1") ||
+          el.hasAttribute("role");
+        if (!interactive) continue;
+        consider(el, hit.rank, hit.matchLen);
       }
     }
   }
+
   return best;
 }
 

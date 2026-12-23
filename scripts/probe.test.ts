@@ -2630,3 +2630,181 @@ test("snapshot roles/selectors/iframes, click({text}), download(), and nested sa
     await close(server);
   }
 }, 30000);
+
+test("audit improvements: goto Page.navigate timeout, click({text}) cursor:pointer fallback, hover, setViewport(null), captureErrors({network}), tab.sleep, select snapshot, --list-profiles, and browser-level cdp hint", async () => {
+  expect(parseOptions(["--list-profiles"])["list-profiles"]).toBe(true);
+  expect(() => parseOptions(["--list-profiles", "--personal"])).toThrow(
+    /--list-profiles takes no other options/
+  );
+
+  const pendingResponses: import("node:http").ServerResponse[] = [];
+  const server = await serve((req, res) => {
+    if (req.url === "/hang") {
+      pendingResponses.push(res);
+      return;
+    }
+    if (req.url === "/fail-500") {
+      res.statusCode = 500;
+      res.setHeader("Content-Type", "text/plain");
+      return res.end("boom");
+    }
+    res.setHeader("Content-Type", "text/html");
+    if (req.url === "/tab") {
+      return res.end("<title>Tab Page</title><p>tab ok</p>");
+    }
+    res.end(`<meta name="viewport" content="width=device-width, initial-scale=1"><title>Audit Fixture</title>
+      <script>
+        window.__events = [];
+        window.__runFailFetch = () => fetch('/fail-500').then((r) => r.status);
+      </script>
+      <p>Plain static copy</p>
+      <div style="cursor:pointer;padding:12px;width:220px" onclick="window.__events.push('card:' + event.isTrusted)">
+        <span>Recurring <b>transfers</b></span>
+      </div>
+      <div style="cursor:pointer;padding:8px;width:180px" onclick="window.__events.push('div-dup')">Same Label</div>
+      <button style="padding:8px" onclick="window.__events.push('btn-dup')">Same Label</button>
+      <div id="hover-box" style="width:160px;height:40px;background:#eee"
+        onmouseenter="window.__events.push('hover:' + event.isTrusted)"
+        onclick="window.__events.push('hover-clicked')">Hover Target</div>
+      <label for="quarter">Billing Period</label>
+      <select id="quarter"><option>Q1 2026</option><option>Q2 2026</option></select>
+      <select id="bare"><option>Alpha</option><option>Beta</option></select>`);
+  });
+
+  try {
+    const base = `http://127.0.0.1:${portOf(server)}`;
+    const result = await runProbe(
+      parseOptions(["--once"]),
+      async ({
+        goto,
+        waitFor,
+        click,
+        hover,
+        snapshot,
+        setViewport,
+        captureErrors,
+        withTab,
+        evaluate,
+        cdp,
+      }) => {
+        const message = (e: unknown) => (e as Error).message;
+
+        // 1. goto() bounds Page.navigate itself with timeoutMs and leaves the tab usable.
+        const hangStart = Date.now();
+        const hangErr = await goto(`${base}/hang`, {
+          wait: "dom",
+          timeoutMs: 400,
+        }).catch(message);
+        const hangMs = Date.now() - hangStart;
+
+        await goto(base);
+
+        // 2. snapshot() keeps <select> labels clean instead of concatenating all <option> text.
+        const snap = await snapshot();
+
+        // 3. click({ text }) matches cursor:pointer cards (even with nested markup), prefers semantic controls, and skips plain static copy.
+        await click({ text: "Recurring transfers" });
+        await click({ text: "Same Label" });
+        const staticErr = await click(
+          { text: "Plain static copy" },
+          { timeoutMs: 250 }
+        ).catch(message);
+
+        // 4. hover() fires trusted mouseenter without clicking.
+        await hover("#hover-box");
+        await hover({ x: 10, y: 10 }, { human: true });
+        const events = await evaluate(
+          () => (window as unknown as { __events: string[] }).__events
+        );
+
+        // 5. setViewport(null) clears device metrics override.
+        const initialWidth = await evaluate(() => window.innerWidth);
+        await setViewport(390, 844, { mobile: true, deviceScaleFactor: 2 });
+        const mobileWidth = await waitFor(
+          () => window.innerWidth === 390 && window.innerWidth,
+          { timeoutMs: 3000 }
+        );
+        await setViewport(null);
+        const restoredWidth = await waitFor(
+          (w) => window.innerWidth === w && window.innerWidth,
+          { args: [initialWidth], timeoutMs: 3000 }
+        );
+
+        // 6. captureErrors({ network: true }) records HTTP >= 400 alongside console errors.
+        const plainErrors = await captureErrors();
+        const netErrors = await captureErrors({ network: true });
+        await evaluate(() =>
+          (
+            window as unknown as { __runFailFetch: () => Promise<number> }
+          ).__runFailFetch()
+        );
+
+        // 7. tab.sleep() is exposed on PageContext inside withTab().
+        const tabResult = await withTab(async (tab) => {
+          await tab.goto(`${base}/tab`);
+          const t0 = Date.now();
+          await tab.sleep(30);
+          return {
+            hasSleep: typeof tab.sleep === "function",
+            sleptMs: Date.now() - t0,
+            title: await tab.evaluate(() => document.title),
+          };
+        });
+
+        // 8. Browser-level cdp.send() on a page domain gives a page-scoped send() hint.
+        const cdpHintErr = await cdp
+          .send("Page.addScriptToEvaluateOnNewDocument", { source: "" })
+          .catch(message);
+
+        return {
+          hangErr,
+          hangMs,
+          snap,
+          staticErr,
+          events,
+          initialWidth,
+          mobileWidth,
+          restoredWidth,
+          plainErrors,
+          netErrors,
+          tabResult,
+          cdpHintErr,
+        };
+      }
+    );
+
+    expect(result.hangErr).toContain("timed out after 400ms");
+    expect(result.hangMs).toBeLessThan(3000);
+
+    const quarter = result.snap.elements.find((e) => e.selector === "#quarter");
+    expect(quarter?.value).toBe("Q1 2026");
+    expect(quarter?.text).toBe("Billing Period");
+    const bare = result.snap.elements.find((e) => e.selector === "#bare");
+    expect(bare?.value).toBe("Alpha");
+    expect(bare?.text).toBeUndefined();
+
+    expect(result.events).toEqual(["card:true", "btn-dup", "hover:true"]);
+    expect(result.staticErr).toContain("matched no element");
+
+    expect(result.mobileWidth).toBe(390);
+    expect(result.restoredWidth).toBe(result.initialWidth);
+
+    expect(result.plainErrors.some((e) => e.includes("[HTTP 500]"))).toBe(
+      false
+    );
+    expect(
+      result.netErrors.some(
+        (e) => e.includes("[HTTP 500] GET") && e.includes("/fail-500")
+      )
+    ).toBe(true);
+
+    expect(result.tabResult.hasSleep).toBe(true);
+    expect(result.tabResult.sleptMs).toBeGreaterThanOrEqual(20);
+    expect(result.tabResult.title).toBe("Tab Page");
+
+    expect(result.cdpHintErr).toContain("use page-scoped send(...)");
+  } finally {
+    for (const r of pendingResponses) r.destroy();
+    await close(server);
+  }
+}, 30000);
