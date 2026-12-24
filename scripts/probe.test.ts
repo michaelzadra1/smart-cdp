@@ -199,12 +199,29 @@ test("standalone Chrome extraction, attachment, failures, and cleanup", async ()
         'return await evaluate(() => { throw new Error("page failure"); });',
         ["--once"]
       ),
-      cli("await new Promise(() => {});", ["--once", "--timeout-ms", "2000"]),
+      // The iframe waits for a debugger that never resumes it.
+      cli(
+        `
+      await goto(${JSON.stringify(url)});
+      on("Target.attachedToTarget", (event) => void cdp.send("Runtime.evaluate", { expression: "1" }, event.sessionId));
+      await send("Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: true, flatten: true });
+      await evaluate(() => {
+        const frame = document.createElement("iframe");
+        frame.src = "http://localhost:" + location.port;
+        document.body.append(frame);
+      });
+      void type("hunter2 ".repeat(200));
+      await sleep(1000);
+      await waitFor(() => false, { timeoutMs: 60000 });
+    `,
+        ["--once", "--timeout-ms", "8000"]
+      ),
       // Like an attach listener awaiting a command on a paused popup: closing
       // Chrome rejects it, which used to crash cleanup and lose the result.
       cli(
         `
       (async () => { await send("Runtime.evaluate", { expression: "new Promise(() => {})", awaitPromise: true }); })();
+      void send("Page.captureScreenshot");
       Promise.reject(new Error("listener failure"));
       return "kept";
     `,
@@ -229,14 +246,21 @@ test("standalone Chrome extraction, attachment, failures, and cleanup", async ()
     expect(failure.status).toBe(1);
     expect(failure.stderr).toMatch(/page failure/);
     expect(timeout.status).toBe(1);
-    expect(timeout.stderr).toMatch(/timed out/);
+    expect(timeout.stderr).toMatch(
+      /Probe timed out after 8000ms\nStill running: type\(\) \d\.\ds, waitFor\(\(\) => false\) \d\.\ds\nSlowest finished: .*sleep\(1000\) 1\.\ds/
+    );
+    expect(timeout.stderr).not.toContain("hunter2");
+    expect(timeout.stderr).toMatch(
+      /Unanswered CDP commands at shutdown: .*Runtime\.evaluate \(session \w+\).* A target paused by waitForDebuggerOnStart/
+    );
+    expect(timeout.stderr).not.toContain("The probe ended before");
     expect(stray.status, stray.stderr).toBe(0);
     expect(JSON.parse(stray.stdout)).toBe("kept");
     expect(stray.stderr).toMatch(
       /Unhandled rejection in probe code: listener failure/
     );
     expect(stray.stderr).toMatch(
-      /Unanswered CDP commands at shutdown: Runtime\.evaluate \(session \w+\)/
+      /Unanswered CDP commands at shutdown: Runtime\.evaluate \(session \w+\), Page\.captureScreenshot \(session \w+\)\. An awaitPromise evaluation answers only when its promise settles\. The probe ended before Chrome answered: await commands sent from an event listener\.\n/
     );
     expect(stray.stderr).not.toMatch(/WebSocket connection closed/);
     expect(lost.status).toBe(1);
@@ -1582,7 +1606,7 @@ test('a "Leave site?" dialog cannot block navigation', async () => {
   }
 });
 
-test("goto settles past SSE/beacons, supports wait: dom, snapshot returns clickable selectors, and click is event-driven", async () => {
+test("goto settles past SSE/beacons, workers and cross-origin iframes, supports wait: dom, snapshot returns clickable selectors, and click is event-driven", async () => {
   const streams: Set<ReturnType<typeof setInterval>> = new Set();
   const server = await serve((req, res) => {
     if (req.url === "/sse" || req.url === "/sse-fetch") {
@@ -1608,6 +1632,11 @@ test("goto settles past SSE/beacons, supports wait: dom, snapshot returns clicka
       res.end();
       return;
     }
+    if (req.url === "/worker.js") {
+      res.setHeader("Content-Type", "text/javascript");
+      res.end("0");
+      return;
+    }
     res.setHeader("Content-Type", "text/html");
     if (req.url === "/streaming") {
       res.end(`<title>Live App</title><main><h1>Ready</h1>
@@ -1616,10 +1645,13 @@ test("goto settles past SSE/beacons, supports wait: dom, snapshot returns clicka
         <input type="radio" id="plan-pro" name="plan" style="display:none">
         <label for="plan-pro" style="display:inline-block;padding:8px">Pro Plan</label>
         <input name="q" placeholder="Search">
-      </main><script>
+      </main><iframe src="http://localhost:${portOf(server)}/ping-frame"></iframe><script>
         new EventSource("/sse");
         fetch("/sse-fetch");
         navigator.sendBeacon("/ping", "x");
+        new Worker("/worker.js");
+        new SharedWorker("/worker.js");
+        new Worker(URL.createObjectURL(new Blob(["0"])));
         document.getElementById("show-late").onclick = () => setTimeout(() => {
           const btn = document.createElement("button");
           btn.id = "late-btn";
@@ -1727,9 +1759,20 @@ test("goto settles past SSE/beacons, supports wait: dom, snapshot returns clicka
   }
 }, 30000);
 
-test("withTab runs parallel background tabs, waitForResponse captures API JSON, fill replaces input with trusted chords, and maxInFlight settles past a long-poll", async () => {
+test("withTab runs parallel background tabs, waitForResponse and captureResponses capture API calls, a long goto timeout keeps the settle cap, fill replaces input with trusted chords, and maxInFlight settles past a long-poll", async () => {
   const server = await serve((req, res) => {
     if (req.url === "/hang") return;
+    if (req.url === "/api/graphql") {
+      res.setHeader("Access-Control-Allow-Origin", "*");
+      res.setHeader("Access-Control-Allow-Headers", "*");
+      res.setHeader("Content-Type", "application/json");
+      if (req.method === "OPTIONS") res.statusCode = 204;
+      return void res.end(req.method === "OPTIONS" ? "" : '{"cart":1}');
+    }
+    if (req.url === "/api/blocked") {
+      res.statusCode = 403;
+      return void res.end("denied");
+    }
     if (req.url === "/api/items") {
       res.setHeader("Content-Type", "application/json");
       setTimeout(
@@ -1747,12 +1790,22 @@ test("withTab runs parallel background tabs, waitForResponse captures API JSON, 
     res.end(`<title>Hub</title>
       <input id="search" value="stale query">
       <button id="load-api">Load</button>
+      <button id="load-cross">Load cross-origin</button>
       <script>
         window.untrusted = 0;
         for (const t of ["keydown", "input", "mousedown", "click"])
           addEventListener(t, (e) => { if (!e.isTrusted) window.untrusted++; }, true);
         fetch("/hang");
         document.getElementById("load-api").onclick = () => fetch("/api/items");
+        document.getElementById("load-cross").onclick = () => {
+          const other = "http://localhost:" + location.port;
+          fetch(other + "/api/graphql", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: '{"operationName":"Cart"}',
+          });
+          fetch(other + "/api/blocked");
+        };
       </script>`);
   });
   try {
@@ -1764,6 +1817,7 @@ test("withTab runs parallel background tabs, waitForResponse captures API JSON, 
         goto,
         settle,
         waitForResponse,
+        captureResponses,
         click,
         fill,
         withTab,
@@ -1773,6 +1827,14 @@ test("withTab runs parallel background tabs, waitForResponse captures API JSON, 
           await cdp.Target.getTargets()
         ).targetInfos.filter((t) => t.type === "page").length;
 
+        // A page that never goes quiet costs the settle cap, not all of a
+        // timeoutMs meant for a slow navigation.
+        const neverQuiet = withTab(async (tab) => {
+          const began = Date.now();
+          const { settled } = await tab.goto(`${base}/`, { timeoutMs: 25000 });
+          return { settled, ms: Date.now() - began };
+        });
+
         // maxInFlight: 1 settles past the 1 hanging /hang request; default 0 does not.
         const t0 = Date.now();
         const page = await goto(`${base}/`, { maxInFlight: 1 });
@@ -1780,12 +1842,20 @@ test("withTab runs parallel background tabs, waitForResponse captures API JSON, 
         const strictSettled = await settle({ timeoutMs: 400 });
 
         // waitForResponse captures the JSON response triggered by a click.
+        const responses = captureResponses(/\/api\//g);
         const apiPending = waitForResponse("/api/items");
         await click("#load-api");
         const api = await apiPending;
         const apiTimeout = await waitForResponse("/never-called", {
           timeoutMs: 200,
         }).catch(message);
+
+        // A cross-origin POST answers with its own body, not its preflight's.
+        const crossPending = waitForResponse("/api/graphql");
+        await click("#load-cross");
+        const cross = await crossPending;
+        await settle({ maxInFlight: 1 });
+        const captured = await responses();
 
         // fill replaces existing input text via trusted Meta+a + Backspace + type.
         await fill("#search", "fresh", { fast: true });
@@ -1810,6 +1880,7 @@ test("withTab runs parallel background tabs, waitForResponse captures API JSON, 
             })
           )
         );
+        const quiet = await neverQuiet;
         const afterTargets = (await cdp.Target.getTargets()).targetInfos.filter(
           (t) => t.type === "page"
         ).length;
@@ -1822,6 +1893,9 @@ test("withTab runs parallel background tabs, waitForResponse captures API JSON, 
           strictSettled,
           api: { status: api.status, json: api.json },
           apiTimeout,
+          cross,
+          captured,
+          quiet,
           afterFast,
           afterTyped,
           tabs,
@@ -1839,6 +1913,47 @@ test("withTab runs parallel background tabs, waitForResponse captures API JSON, 
     expect(result.apiTimeout).toMatch(
       /waitForResponse timed out after 200ms waiting for "\/never-called"/
     );
+    expect(result.cross).toMatchObject({
+      status: 200,
+      method: "POST",
+      postData: '{"operationName":"Cart"}',
+      json: { cart: 1 },
+    });
+    expect(
+      result.captured
+        .map(({ url, method, status, json, error }) => ({
+          path: new URL(url).pathname,
+          method,
+          status,
+          json,
+          error,
+        }))
+        .sort((a, b) => a.path.localeCompare(b.path))
+    ).toEqual([
+      {
+        path: "/api/blocked",
+        method: "GET",
+        status: 403,
+        json: undefined,
+        error: expect.stringMatching(/^HTTP 403, CORS: .*net::ERR_FAILED$/),
+      },
+      {
+        path: "/api/graphql",
+        method: "POST",
+        status: 200,
+        json: { cart: 1 },
+        error: undefined,
+      },
+      {
+        path: "/api/items",
+        method: "GET",
+        status: 200,
+        json: { items: ["a", "b"], count: 2 },
+        error: undefined,
+      },
+    ]);
+    expect(result.quiet.settled).toBe(false);
+    expect(result.quiet.ms).toBeLessThan(15000);
     expect(result.afterFast).toBe("fresh");
     expect(result.afterTyped).toEqual({ value: "typed", untrusted: 0 });
     expect(result.tabs).toEqual([

@@ -239,12 +239,8 @@ const refusal = [...results.values()].find((r) => r.denied);
 // Retry set: items with no `data` entry. Recover the session first if `refusal` is set.
 ```
 
-Checked in Chrome against a local fixture: 200 items with a cap of 6 that the
-server never saw exceeded, in 9 drains; a 429 on request 51, or an HTML
-challenge on request 41, stopped dispatch while the requests in flight still
-landed; a second start stopped the first dispatcher; a fresh agent using this template
-collected a 300-item catalog behind a 10-requests-per-second meter with no
-refusals.
+A refusal or an HTML challenge stops dispatch while the requests in flight still
+land, and a second start stops the first dispatcher.
 
 - Run the whole stream inside one probe only with `--timeout-ms` above the
   setup time plus `budgetMs` plus `fetchTimeoutMs`. A probe that hits its
@@ -398,8 +394,8 @@ every item of a run.
   browser whose HTTP endpoint answers while its CDP layer is wedged hangs
   forever.
 - Latch transport loss: after the first lost-connection error, fail every later
-  call at once until a reconnect, rather than letting each burn its own timeout
-  (one run burned 150 s twelve times and settled nothing).
+  call at once until a reconnect, rather than letting each burn its own timeout:
+  twelve calls at 150 s each take 30 minutes and settle nothing.
 - A 5 s `Runtime.evaluate` of `1` separates a dead connection from a stalled
   page. A tab can pass it and still be deaf to its fan-out, so also treat a
   stall past the healthy completion time (its p99) as dead.
@@ -521,9 +517,9 @@ repeatedly or unattended. For a one-off pull, find a safe rate once
 Write page code as real functions, serialize them with `fn.toString()` (the
 probe's `evaluate(fn, ...args)` does this), and pass every dependency as an
 argument. A module-scope constant passes typechecking and then throws
-`ReferenceError` in the page; one shipped that way and every request came back
+`ReferenceError` in the page, where a caught error can turn every request into
 status 0. In a codebase, guard every serialized function with one test that
 rebuilds it from its source with `new Function`, calls it with stub inputs, and
 scans the source for identifiers it uses but never declares. Wire types lie: a
-numeric field that arrived as a string zeroed a whole run, so coerce with
+numeric field that arrives as a string can zero a whole run, so coerce with
 `Number()` and check `Number.isFinite`.

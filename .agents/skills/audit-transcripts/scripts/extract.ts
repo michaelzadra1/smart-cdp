@@ -59,6 +59,8 @@ export type ExtractSummary = {
 };
 
 const PROBE_MARKER = /probe\.ts/;
+/** Longer than 95% of probe commands, so an extract shows the whole probe. */
+const COMMAND_CHARS = 4000;
 const ERROR_SIGNAL =
   /Error:|timed out|exited with code [1-9]|Exit code [1-9]|CdpProtocolError|Unanswered CDP|Lost the browser|is busy:|Cannot |Failed|Timeout|ECONNREFUSED|matched no element|No node found/i;
 const COMMENTARY_SIGNAL =
@@ -230,6 +232,24 @@ function isAfterCutoff(raw: unknown, sinceMs: number): boolean {
   return ms === null || ms >= sinceMs;
 }
 
+/**
+ * Whether a tool call's shell command runs smart-cdp's probe.ts, by path or
+ * through a variable (`P=…/scripts/probe.ts; bun "$P"`). Reading, editing or
+ * mentioning the file does not count, nor does another project's probe.ts.
+ */
+export function runsProbe(command: unknown): command is string {
+  if (typeof command !== "string") return false;
+  const line = command.replace(/\\\n/g, " ");
+  const scripts = ["scripts/probe\\.ts"];
+  for (const [, name] of line.matchAll(
+    /\b(\w+)=["']?[^\s"';]*scripts\/probe\.ts/g
+  ))
+    scripts.push(`\\$\\{?${name}\\b`);
+  return new RegExp(
+    `\\bbun\\s+(?!(?:test|check|lint|fmt|build)\\b)[^;|&\\n]*(?:${scripts.join("|")})`
+  ).test(line);
+}
+
 async function walkJsonlFiles(dir: string): Promise<string[]> {
   const files: string[] = [];
   let entries: Dirent[];
@@ -256,6 +276,8 @@ type ClaudeToolEvent = {
   cmd: string;
   result: string | null;
   isError: boolean;
+  /** Seconds from the call to its result. */
+  seconds?: number;
 };
 
 type ClaudeNoteEvent = {
@@ -334,6 +356,8 @@ function parseClaudeTranscript(text: string, sinceMs: number) {
             }
             rec.result = clip(resText, 1600);
             rec.isError = Boolean(block.is_error);
+            const ms = Date.parse(at) - Date.parse(rec.at);
+            if (!Number.isNaN(ms)) rec.seconds = ms / 1000;
           }
         }
       }
@@ -347,20 +371,13 @@ function parseClaudeTranscript(text: string, sinceMs: number) {
           }
         } else if (block.type === "tool_use") {
           const name = typeof block.name === "string" ? block.name : "tool";
-          const input = block.input;
-          const serialized = JSON.stringify(input ?? {});
-          if (!PROBE_MARKER.test(serialized)) continue;
-          const cmd =
-            typeof input === "object" &&
-            input !== null &&
-            typeof (input as { command?: unknown }).command === "string"
-              ? (input as { command: string }).command
-              : serialized;
+          const cmd = (block.input as { command?: unknown } | null)?.command;
+          if (!runsProbe(cmd)) continue;
           const rec: ClaudeToolEvent = {
             kind: "tool",
             at,
             name,
-            cmd: clip(cmd, 1600),
+            cmd: clip(cmd, COMMAND_CHARS),
             result: null,
             isError: false,
           };
@@ -493,20 +510,15 @@ async function parseAgyTranscript(
       for (const rawTc of toolCalls) {
         if (typeof rawTc !== "object" || rawTc === null) continue;
         const tc = rawTc as { name?: unknown; args?: Record<string, unknown> };
-        const serialized = JSON.stringify(tc);
-        if (!PROBE_MARKER.test(serialized)) continue;
         const name = typeof tc.name === "string" ? tc.name : "tool";
-        const args = tc.args ?? {};
-        const cmd =
-          typeof args.CommandLine === "string"
-            ? args.CommandLine
-            : JSON.stringify(args);
+        const cmd = tc.args?.CommandLine;
+        if (!runsProbe(cmd)) continue;
         events.push({
           kind: "tool_call",
           step,
           at,
           name,
-          cmd: clip(cmd, 1600),
+          cmd: clip(cmd, COMMAND_CHARS),
         });
         probeRowIndices.push(i);
       }
@@ -593,7 +605,7 @@ function renderClaudeMarkdown(
     if (ev.kind === "tool") {
       lines.push(
         "",
-        `### TOOL ${ev.name} (${ev.at || "no-ts"}, is_error=${ev.isError})`,
+        `### TOOL ${ev.name} (${ev.at || "no-ts"}, ${ev.seconds === undefined ? "" : `took ${ev.seconds.toFixed(1)}s, `}is_error=${ev.isError})`,
         "```sh",
         ev.cmd,
         "```",

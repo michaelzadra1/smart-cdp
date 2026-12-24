@@ -24,7 +24,7 @@ Before blaming egress or fingerprinting:
 | `Not connected`, closed socket, missing CDP session | Transport or CDP session loss, or a claimed browser that was released | Browser owner, target existence, fresh attach; for a claimed browser, its idle timeout or `--end-session` |
 | `Inspected target navigated or closed` | Redirect, reload or bot check replaced the page during a long `evaluate` | Poll with `waitFor` |
 | Command never answers; listed as unanswered at shutdown | Target paused by `waitForDebuggerOnStart` | Resume it; [PROTOCOL.md](PROTOCOL.md#targets-and-child-sessions) |
-| Body unavailable | Read before completion | Pair `requestId` with `Network.loadingFinished` |
+| Body unavailable | Read before completion, or after the page navigated | `waitForResponse` or `captureResponses`, which read each body as it finishes |
 | DOM action has no effect | Selector or event mismatch | Geometry, disabled state, real CDP input |
 
 ## Replay a request

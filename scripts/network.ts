@@ -35,7 +35,8 @@ function isEventStream(response: {
  * Network, and following costs about 70 microseconds a request.
  */
 export async function trackNetwork(send: Send, on: OnEvent) {
-  const inFlight = new Set<string>();
+  /** Open requests by ID, with the frame each belongs to. */
+  const inFlight = new Map<string, string | undefined>();
   const documentStatus = new Map<string, number>();
   const waiters = new Set<() => void>();
   const disposers = new Set<() => void>();
@@ -57,9 +58,12 @@ export async function trackNetwork(send: Send, on: OnEvent) {
     notify();
   };
 
-  on("Network.requestWillBeSent", ({ requestId, type }) => {
+  on("Network.requestWillBeSent", ({ requestId, type, frameId, loaderId }) => {
     if (type && IGNORED_TYPES.has(type)) return;
-    inFlight.add(requestId);
+    // A worker's own script: Chrome reports its end to the worker's session,
+    // never here. Only these requests name a frame without a loader.
+    if (frameId && !loaderId) return;
+    inFlight.set(requestId, frameId);
     lastActivity = Date.now();
     notify();
   });
@@ -78,6 +82,12 @@ export async function trackNetwork(send: Send, on: OnEvent) {
     domReady = false;
     lastActivity = Date.now();
     notify();
+  });
+  // A cross-origin iframe moves to its own process once its headers arrive, and
+  // Chrome reports the end of its document to that process's session.
+  on("Page.frameDetached", ({ frameId }) => {
+    for (const [requestId, owner] of inFlight)
+      if (owner === frameId) ended({ requestId });
   });
   on("Page.domContentEventFired", markDomReady);
   on("Page.loadEventFired", markDomReady);

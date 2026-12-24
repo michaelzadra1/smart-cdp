@@ -19,15 +19,22 @@ with `CdpConnectionClosedError`.
 
 ## Navigate and extract
 
-`goto(url, { wait = "settle", quietMs, timeoutMs })` sends `Page.navigate`
-(bounded by `timeoutMs`, 30 s default; sends `Page.stopLoading` and throws on
-timeout), throws on `errorText`, then waits event-driven:
+`goto(url, { wait = "settle", quietMs, timeoutMs, maxInFlight })` sends
+`Page.navigate`, throws on `errorText`, then waits event-driven. `timeoutMs`
+(30 s) bounds the whole call; when the navigation itself uses it up, `goto`
+sends `Page.stopLoading` and throws.
 
 - `"settle"` (default): calls `settle()` — waits for parsed DOM and no tracked
-  request in flight for `quietMs` (300 ms), up to `timeoutMs` (5 s). Streaming
-  and fire-and-forget traffic (`EventSource`, `text/event-stream`, `WebSocket`,
-  `Media`, `Ping`, `Prefetch`, `CSPViolationReport`) is ignored so SSE apps,
-  HMR dev servers and audio/video pages settle quickly instead of timing out.
+  request in flight for `quietMs` (300 ms), for at most 5 s of `timeoutMs`, so
+  allowing for a slow server does not make a page that never goes quiet slow
+  too. For a longer quiet wait, use `goto(url, { wait: "dom" })` and then
+  `settle({ timeoutMs })`. Streaming and fire-and-forget traffic
+  (`EventSource`, `text/event-stream`, `WebSocket`, `Media`, `Ping`,
+  `Prefetch`, `CSPViolationReport`) is ignored so SSE apps, HMR dev servers and
+  audio/video pages settle quickly instead of timing out. Worker scripts and
+  what a cross-origin iframe loads are not counted either, because Chrome
+  reports those to other CDP sessions: `waitFor` the content an iframe or
+  worker produces.
 - `"dom"`: waits for `Page.domContentEventFired` (up to `timeoutMs`, 15 s).
   Use `"dom"` when `waitFor()` follows immediately so you do not pay a network
   quiet wait before `waitFor` starts.
@@ -103,27 +110,26 @@ await click("button[type=submit]");
 const { status, json } = await pending;
 ```
 
-For multiple responses or custom filtering, `Network` is already enabled on
-every probe — use `on(event, fn)` (scoped to the bound page and auto-removed on
-exit) to correlate `Network.responseReceived` and `Network.loadingFinished` by
-`requestId`:
+For every matching response, such as finding which API calls a page makes or
+saving each page of results, start `captureResponses(match)` before the action
+and call what it returns for the responses finished so far:
 
 ```js
-const responses = new Map();
-const completed = new Set();
-const offResp = on("Network.responseReceived", ({ requestId, response }) => {
-  if (response.url.includes("/api/")) responses.set(requestId, response);
-});
-const offFin = on("Network.loadingFinished", ({ requestId }) => completed.add(requestId));
-// Navigate and wait for the specific application response here.
-// Fetch bodies AFTER waiting (not inside an `async` `on(...)` listener, which
-// can leave unanswered `Network.getResponseBody` calls at shutdown):
-// const body = await send("Network.getResponseBody", { requestId });
-// Decode body.body with Buffer.from(body.body, "base64") if body.base64Encoded.
-// Call offResp() / offFin() in finally when continuing with other work.
+const api = captureResponses(({ url, postData }) =>
+  url.includes("/graphql") && /"operationName":"(Cart|Offers)"/.test(postData ?? ""));
+await goto("https://example.com/cart");
+const calls = await api(); // [{ url, status, method, postData, json, body, error? }]
+await Bun.write("/absolute/task/path/calls.json", JSON.stringify(calls));
 ```
 
-`responseReceived` does not prove the body is complete. Check
+Both read each body as it finishes, because Chrome drops a page's bodies when it
+navigates (`No resource with given identifier found`), and both skip CORS
+preflights, which share the real request's URL. A request that failed at the
+CORS or network layer is listed with `error` and its HTTP status. Bodies are
+decoded as text: save an image or PDF with `download(url, path)`.
+
+For other network events, use `on(event, fn)`: `Network` is already enabled on
+every probe. `responseReceived` does not prove the body is complete. Check
 `Network.loadingFailed` separately, including `blockedReason === "inspector"`
 for requests blocked by CDP. Count blocks by that field, not by `errorText`,
 which Android Chrome can leave empty. Redirects may reuse request IDs. Do not add broad
@@ -232,14 +238,15 @@ cdp.off("Target.attachedToTarget", onAttach);
 cdp.off("Target.detachedFromTarget", onDetach);
 ```
 
-Auto-attach rules, observed on Chrome 154:
+Auto-attach rules:
 
 - Register the `Target.attachedToTarget` listener before calling
   `setAutoAttach`. Existing targets are reported before the command returns.
-- A target attached while waiting (`waitingForDebugger: true`) answers no
-  Page, Network or Runtime command until `Runtime.runIfWaitingForDebugger`.
-  Awaiting `Network.enable` before resuming never returns. Send the setup
-  commands and the resume together, then await them all.
+- A popup attached while waiting (`waitingForDebugger: true`) answers no
+  Page, Network or Runtime command until `Runtime.runIfWaitingForDebugger`, so
+  awaiting `Network.enable` before resuming never returns. An iframe answers
+  the `enable` commands but no `Runtime.evaluate`. Send the setup commands and
+  the resume together, then await them all.
 - Resume every paused target you are not using. Detaching does not resume it.
 - An `async` listener's errors escape the probe's `await` chain. Catch them
   inside the listener.

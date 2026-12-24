@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { extname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { parseArgs } from "node:util";
+import type ProtocolApi from "devtools-protocol/types/protocol";
 import type ProtocolMappingApi from "devtools-protocol/types/protocol-mapping";
 import {
   browserEndpoint,
@@ -128,7 +129,8 @@ type GotoOptions = SettleOptions & { wait?: GotoWait };
 /**
  * Navigates and waits according to `wait` (default `"settle"`). Use
  * `{ wait: "dom" }` when following immediately with `waitFor()` so you do not
- * wait for network quiet first. Throws when the navigation fails; returns
+ * wait for network quiet first. `timeoutMs` bounds the whole call; settling
+ * takes at most 5 s of it. Throws when the navigation fails; returns
  * `{ url, status, settled }`.
  */
 export type Goto = (
@@ -167,6 +169,7 @@ export type ResponseMatch =
       url: string;
       status: number;
       method?: string;
+      postData?: string;
       mimeType: string;
     }) => boolean);
 
@@ -179,10 +182,15 @@ export type WaitForResponseOptions = {
 export type CapturedResponse = {
   url: string;
   status: number;
+  method?: string;
+  /** The request's body, which tells GraphQL calls to one URL apart. */
+  postData?: string;
   headers: Record<string, string>;
   mimeType: string;
   body?: string;
   json?: unknown;
+  /** Why a request that failed has no response (captureResponses only). */
+  error?: string;
 };
 
 /** Event-driven capture of the next matching network response and its completed body. */
@@ -190,6 +198,14 @@ export type WaitForResponse = (
   match: ResponseMatch,
   options?: WaitForResponseOptions
 ) => Promise<CapturedResponse>;
+
+/**
+ * Starts capturing every matching response with its completed body. Call the
+ * returned function for those that have finished so far.
+ */
+export type CaptureResponses = (
+  match: ResponseMatch
+) => () => Promise<CapturedResponse[]>;
 
 type ScrollOptions = {
   x?: number;
@@ -264,6 +280,7 @@ export type PageContext = {
   settle: Settle;
   waitFor: WaitFor;
   waitForResponse: WaitForResponse;
+  captureResponses: CaptureResponses;
   snapshot: Snapshot;
   scroll: Scroll;
   screenshot: Screenshot;
@@ -293,6 +310,7 @@ export type ProbeContext = PageContext & {
 export type Probe<T = unknown> = (context: ProbeContext) => Promise<T>;
 
 const SESSION_IDLE_MS = 30 * 60 * 1000;
+const SETTLE_MS = 5000;
 
 const POLL_OPTIONS = ["args", "timeoutMs", "intervalMs"];
 const CLICK_OPTIONS = ["args", "timeoutMs", "intervalMs", "human"];
@@ -389,8 +407,8 @@ CHROME_BIN overrides executable discovery. Requires Bun and Chrome (--personal a
 stdin and --eval take an async JavaScript function body. --file paths resolve from your cwd;
 type a --file probe with the ProbeContext type exported by probe.ts.
 Context: { cdp, send, on, sessionId, targetId, evaluate, goto, settle, waitFor,
-  waitForResponse, snapshot, scroll, screenshot, download, setViewport,
-  captureErrors, click, hover, fill, type, press, withTab, sleep,
+  waitForResponse, captureResponses, snapshot, scroll, screenshot, download,
+  setViewport, captureErrors, click, hover, fill, type, press, withTab, sleep,
   clickRecaptchaCheckbox, clickTurnstileCheckbox, holdPressAndHoldButton }
 send(method, params) addresses the bound page. on(event, fn) subscribes to a
   page-scoped CDP event (returns unsubscribe; cleans up on exit; Network and Page
@@ -399,14 +417,18 @@ evaluate(fn, ...args) serializes a self-contained page function and JSON argumen
 and returns its JSON value; a returned DOM element throws.
 goto(url, { wait = "settle", quietMs, timeoutMs, maxInFlight }) navigates and waits:
   "settle" (default: event-driven DOM + quiet network), "dom" (DOMContentLoaded,
-  fast before waitFor), "load" (load event), or "none". Returns { url, status, settled }.
+  fast before waitFor), "load" (load event), or "none". timeoutMs (30000) bounds the
+  whole call; settling takes at most 5000 of it. Returns { url, status, settled }.
 settle({ quietMs = 300, timeoutMs = 5000, maxInFlight = 0 }) waits event-driven
 until the document is parsed and at most maxInFlight non-streaming requests remain
 open for quietMs; false on timeout.
 waitForResponse(match, { timeoutMs = 15000, body = true }) waits event-driven for a
 matching network response (including 3xx redirects) to finish loading and returns
-{ url, status, headers, mimeType, body, json }; rejects immediately with status on
-CORS or network failure.
+{ url, status, method, postData, headers, mimeType, body, json }; rejects immediately
+with status on CORS or network failure.
+captureResponses(match) starts capturing every matching response; call the function
+it returns (await responses()) for the list finished so far, each as above, or with
+error when the request failed.
 snapshot({ selector, maxText = 3000, maxElements = 60 }) returns normalized page
 text plus visible interactive elements with verified CSS selectors for click().
 scroll(deltaY | "top" | "bottom" | { x, y, to, selector }) scrolls immediately
@@ -937,6 +959,65 @@ async function closeTab(
   await cdp.Target.closeTarget({ targetId }).catch(() => {});
 }
 
+/** Follows a probe's helper calls, so one that is stopped says where its time
+ *  went: a deadline alone does not show which wait spent it. */
+function trackCalls() {
+  type Call = { label: string; began: number };
+  const running = new Set<Call>();
+  const slow: { label: string; ms: number }[] = [];
+  const describe = (name: string, arg: unknown) => {
+    // What type() types can be a password.
+    if (name === "type" || arg === undefined) return `${name}()`;
+    const text = (typeof arg === "function" ? String(arg) : Bun.inspect(arg))
+      .replace(/\s+/g, " ")
+      .trim();
+    return `${name}(${text.length > 80 ? `${text.slice(0, 80)}…` : text})`;
+  };
+  return {
+    /** Wraps every helper that returns a promise. */
+    follow: <T extends object>(helpers: T, prefix = ""): T =>
+      Object.fromEntries(
+        Object.entries(helpers).map(([name, helper]) => [
+          name,
+          typeof helper !== "function"
+            ? helper
+            : (...args: unknown[]) => {
+                const result: unknown = helper(...args);
+                if (!(result instanceof Promise)) return result;
+                const call = {
+                  label: prefix + describe(name, args[0]),
+                  began: Date.now(),
+                };
+                running.add(call);
+                return result.finally(() => {
+                  running.delete(call);
+                  const ms = Date.now() - call.began;
+                  if (ms >= 1000) slow.push({ label: call.label, ms });
+                });
+              },
+        ])
+      ) as T,
+    /** What is still running and what took longest, one line each. */
+    summary: () => {
+      const line = (title: string, calls: { label: string; ms: number }[]) =>
+        calls.length
+          ? `\n${title}: ${calls
+              .toSorted((a, b) => b.ms - a.ms)
+              .slice(0, 5)
+              .map(({ label, ms }) => `${label} ${(ms / 1000).toFixed(1)}s`)
+              .join(", ")}`
+          : "";
+      const now = Date.now();
+      return (
+        line(
+          "Still running",
+          [...running].map(({ label, began }) => ({ label, ms: now - began }))
+        ) + line("Slowest finished", slow)
+      );
+    },
+  };
+}
+
 const AsyncFunction = (async () => {}).constructor as new (
   ...args: string[]
 ) => Probe;
@@ -965,22 +1046,35 @@ export async function runProbe<T = unknown>(
   const launchAbort = new AbortController();
   let launching: Promise<LaunchedChrome> | undefined;
   const openTabs = new Set<OpenTab>();
+  const boundSessions = new Set<string>();
+  const calls = trackCalls();
   // A launched Chrome stops with the probe; a session's Chrome and tab stay,
   // but any child tabs opened by withTab are closed so timeouts never leak them.
   const cleanup = () => {
     cleaning ??= (async () => {
+      const ended = closing;
       closing = true;
       launchAbort.abort();
       chrome ??= await launching?.catch(() => undefined);
-      // A command Chrome never answered usually names why a probe hung: a
-      // target paused by waitForDebuggerOnStart answers nothing until resumed.
+      // A command Chrome never answered often names why a probe hung.
       const waiting = cdp?.unanswered() ?? [];
-      if (waiting.length)
-        console.error(
-          `Unanswered CDP commands at shutdown: ${waiting.join(", ")}. ` +
-            "A target paused by waitForDebuggerOnStart answers only after Runtime.runIfWaitingForDebugger; " +
-            "an awaitPromise evaluation answers only when its promise settles."
+      if (waiting.length) {
+        const names = waiting.map(({ method, sessionId }) =>
+          sessionId ? `${method} (session ${sessionId})` : method
         );
+        const hints = waiting.map(({ method, sessionId }) =>
+          sessionId && !boundSessions.has(sessionId)
+            ? " A target paused by waitForDebuggerOnStart answers only after Runtime.runIfWaitingForDebugger."
+            : /^Runtime\.(evaluate|callFunctionOn)$/.test(method)
+              ? " An awaitPromise evaluation answers only when its promise settles."
+              : ended
+                ? " The probe ended before Chrome answered: await commands sent from an event listener."
+                : ""
+        );
+        console.error(
+          `Unanswered CDP commands at shutdown: ${names.join(", ")}.${[...new Set(hints)].join("")}`
+        );
+      }
       const client = cdp;
       if (client && openTabs.size) {
         const tabs = [...openTabs];
@@ -1013,10 +1107,10 @@ export async function runProbe<T = unknown>(
     }
   };
   const interrupt = () => {
-    void stop(130, "Probe interrupted");
+    void stop(130, `Probe interrupted${calls.summary()}`);
   };
   const terminate = () => {
-    void stop(143, "Probe terminated");
+    void stop(143, `Probe terminated${calls.summary()}`);
   };
   // An async event listener rejects outside the probe's await chain. The
   // runtime would exit on it mid-run or mid-cleanup, losing the result and the
@@ -1035,7 +1129,10 @@ export async function runProbe<T = unknown>(
   process.once("SIGTERM", terminate);
   process.on("unhandledRejection", unhandled);
   const timer = setTimeout(() => {
-    void stop(1, `Probe timed out after ${options.timeout}ms`);
+    void stop(
+      1,
+      `Probe timed out after ${options.timeout}ms${calls.summary()}`
+    );
   }, options.timeout);
   try {
     let endpoint = options["ws-url"];
@@ -1129,6 +1226,7 @@ export async function runProbe<T = unknown>(
       isPersonal: boolean,
       emulateFocus = false
     ): Promise<{ page: PageContext; dispose: () => void }> => {
+      boundSessions.add(boundSessionId);
       const send: Send = (method, params) =>
         client.send(method, params ?? {}, boundSessionId);
       const disposers = new Set<() => void>();
@@ -1436,49 +1534,138 @@ export async function runProbe<T = unknown>(
           true
         )) as never;
       };
-      const waitForResponse: WaitForResponse = (match, opts = {}) => {
-        knownOptions("waitForResponse", opts, RESPONSE_OPTIONS);
-        const { timeoutMs = 15000, body: wantBody = true } = opts;
-        type Info = Omit<CapturedResponse, "body" | "json">;
-        const matches = (info: Omit<Info, "headers"> & { method?: string }) =>
+      /** Hands `report` each matching response as it finishes; returns a stop fn. */
+      const watchResponses = (
+        match: ResponseMatch,
+        wantBody: boolean,
+        report: (response: Promise<CapturedResponse>) => void
+      ) => {
+        type Request = { url: string; method: string; postData?: string };
+        const matches = (response: CapturedResponse) =>
           typeof match === "string"
-            ? info.url.includes(match)
+            ? response.url.includes(match)
             : match instanceof RegExp
-              ? match.test(info.url)
-              : Boolean(match(info));
-        const infoOf = (response: Info): Info => ({
-          url: response.url,
-          status: response.status,
-          headers: response.headers ?? {},
-          mimeType: response.mimeType ?? "",
+              ? response.url.search(match) >= 0 // test() skips matches under /g
+              : Boolean(match(response));
+        const captured = (
+          { url, status, headers, mimeType }: ProtocolApi.Network.Response,
+          request?: Request
+        ): CapturedResponse => ({
+          url,
+          status,
+          method: request?.method,
+          postData: request?.postData,
+          headers: headers ?? {},
+          mimeType: mimeType ?? "",
         });
-        const { promise, resolve, reject } =
-          Promise.withResolvers<CapturedResponse>();
-        const requests = new Map<string, { url: string; method: string }>();
+        const requests = new Map<string, Request>();
+        const preflights = new Set<string>();
         const statuses = new Map<string, number>();
         const finished = new Set<string>();
-        const pendingMatch = new Map<string, Info>();
+        const pending = new Map<string, CapturedResponse>();
 
-        const readAndResolve = async (requestId: string, info: Info) => {
-          if (!wantBody) return resolve(info);
+        const withBody = async (
+          requestId: string,
+          response: CapturedResponse
+        ): Promise<CapturedResponse> => {
           try {
             const raw = await send("Network.getResponseBody", { requestId });
             const body = raw.base64Encoded
               ? Buffer.from(raw.body, "base64").toString("utf8")
               : raw.body;
-            const captured: CapturedResponse = { ...info, body };
             try {
-              captured.json = JSON.parse(body);
+              return { ...response, body, json: JSON.parse(body) };
             } catch {
               // empty or non-JSON body
+              return { ...response, body };
             }
-            resolve(captured);
           } catch {
             // 204/304 or empty response body has no stored resource.
-            resolve({ ...info, body: "" });
+            return { ...response, body: "" };
           }
         };
 
+        const offs = [
+          on(
+            "Network.requestWillBeSent",
+            ({ requestId, request, redirectResponse, initiator }) => {
+              // A cross-origin call's OPTIONS check has the same URL and
+              // finishes first, with no body.
+              if (initiator.type === "preflight")
+                return void preflights.add(requestId);
+              const { url, method, postData } = request;
+              if (redirectResponse) {
+                const response = captured(
+                  redirectResponse,
+                  requests.get(requestId) ?? { url, method, postData }
+                );
+                if (matches(response))
+                  report(
+                    Promise.resolve(
+                      wantBody ? { ...response, body: "" } : response
+                    )
+                  );
+              }
+              requests.set(requestId, { url, method, postData });
+              finished.delete(requestId);
+            }
+          ),
+          on(
+            "Network.responseReceivedExtraInfo",
+            ({ requestId, statusCode }) => {
+              statuses.set(requestId, statusCode);
+            }
+          ),
+          on("Network.responseReceived", ({ requestId, response: raw }) => {
+            if (preflights.has(requestId)) return;
+            const response = captured(raw, requests.get(requestId));
+            if (!matches(response)) return;
+            if (!wantBody) report(Promise.resolve(response));
+            else if (finished.has(requestId))
+              report(withBody(requestId, response));
+            else pending.set(requestId, response);
+          }),
+          on("Network.loadingFinished", ({ requestId }) => {
+            finished.add(requestId);
+            const response = pending.get(requestId);
+            pending.delete(requestId);
+            if (response) report(withBody(requestId, response));
+          }),
+          on("Network.loadingFailed", (event) => {
+            const { requestId, corsErrorStatus } = event;
+            const reason = event.errorText || "network error";
+            const response = pending.get(requestId);
+            pending.delete(requestId);
+            if (response)
+              return report(Promise.resolve({ ...response, error: reason }));
+            // A CORS-blocked response (such as a bot-manager 403 with no ACAO
+            // header) fires loadingFailed without responseReceived; report it
+            // with its HTTP status instead of leaving the caller to time out.
+            const request = requests.get(requestId);
+            if (!request) return;
+            const status = statuses.get(requestId) ?? 0;
+            const failed = { ...request, status, headers: {}, mimeType: "" };
+            if (!matches(failed)) return;
+            const cors = corsErrorStatus?.corsError;
+            const error = [
+              status && `HTTP ${status}`,
+              cors && `CORS: ${cors}`,
+              reason,
+            ]
+              .filter(Boolean)
+              .join(", ");
+            report(Promise.resolve({ ...failed, error }));
+          }),
+        ];
+        return () => {
+          for (const off of offs) off();
+        };
+      };
+      const waitForResponse: WaitForResponse = (match, opts = {}) => {
+        knownOptions("waitForResponse", opts, RESPONSE_OPTIONS);
+        const { timeoutMs = 15000, body = true } = opts;
+        const { promise, resolve, reject } =
+          Promise.withResolvers<CapturedResponse>();
         const onDispose = () => reject(new TabClosedError());
         disposers.add(onDispose);
         const deadline = setTimeout(
@@ -1496,72 +1683,28 @@ export async function runProbe<T = unknown>(
             ),
           timeoutMs
         );
-        const offs = [
-          on(
-            "Network.requestWillBeSent",
-            ({ requestId, request, redirectResponse }) => {
-              const { url, method } = request;
-              if (redirectResponse) {
-                const info = infoOf(redirectResponse);
-                const redirected = requests.get(requestId)?.method ?? method;
-                if (matches({ ...info, method: redirected }))
-                  return resolve(wantBody ? { ...info, body: "" } : info);
-              }
-              requests.set(requestId, { url, method });
-              finished.delete(requestId);
-            }
-          ),
-          on(
-            "Network.responseReceivedExtraInfo",
-            ({ requestId, statusCode }) => {
-              statuses.set(requestId, statusCode);
-            }
-          ),
-          on("Network.responseReceived", ({ requestId, response }) => {
-            const info = infoOf(response);
-            const method = requests.get(requestId)?.method;
-            if (!matches({ ...info, method })) return;
-            if (!wantBody || finished.has(requestId))
-              void readAndResolve(requestId, info);
-            else pendingMatch.set(requestId, info);
-          }),
-          on("Network.loadingFinished", ({ requestId }) => {
-            finished.add(requestId);
-            const info = pendingMatch.get(requestId);
-            pendingMatch.delete(requestId);
-            if (info) void readAndResolve(requestId, info);
-          }),
-          on("Network.loadingFailed", (event) => {
-            const { requestId, corsErrorStatus } = event;
-            const reason = event.errorText || "network error";
-            const failed = (url: string, detail: string) =>
-              reject(new Error(`waitForResponse: ${url} failed (${detail})`));
-            const info = pendingMatch.get(requestId);
-            if (info) return failed(info.url, reason);
-            // A CORS-blocked response (such as a bot-manager 403 with no ACAO
-            // header) fires loadingFailed without responseReceived; fail fast
-            // with its HTTP status instead of timing out.
-            const req = requests.get(requestId);
-            const status = statuses.get(requestId) ?? 0;
-            if (!req || !matches({ ...req, status, mimeType: "" })) return;
-            const cors = corsErrorStatus?.corsError;
-            failed(
-              req.url,
-              [status && `HTTP ${status}`, cors && `CORS: ${cors}`, reason]
-                .filter(Boolean)
-                .join(", ")
+        const stop = watchResponses(match, body, async (response) => {
+          const { error, ...found } = await response;
+          if (error)
+            reject(
+              new Error(`waitForResponse: ${found.url} failed (${error})`)
             );
-          }),
-        ];
+          else resolve(found);
+        });
         return promise.finally(() => {
           clearTimeout(deadline);
           disposers.delete(onDispose);
-          for (const off of offs) off();
+          stop();
         });
+      };
+      const captureResponses: CaptureResponses = (match) => {
+        const responses: Promise<CapturedResponse>[] = [];
+        watchResponses(match, true, (response) => responses.push(response));
+        return () => Promise.all(responses);
       };
       const settle: Settle = async (opts = {}) => {
         knownOptions("settle", opts, SETTLE_OPTIONS);
-        const { quietMs = 300, timeoutMs = 5000, maxInFlight = 0 } = opts;
+        const { quietMs = 300, timeoutMs = SETTLE_MS, maxInFlight = 0 } = opts;
         return network.waitQuiet(
           quietMs,
           timeoutMs,
@@ -1579,8 +1722,8 @@ export async function runProbe<T = unknown>(
           throw new Error(
             `goto: unknown wait ${JSON.stringify(wait)}; use "settle", "dom", "load" or "none"`
           );
-        const navTimeoutMs = opts.timeoutMs ?? 30000;
-        const deadline = Date.now() + navTimeoutMs;
+        const { timeoutMs = 30000 } = opts;
+        const deadline = Date.now() + timeoutMs;
         const timedOut = Symbol("timedOut");
         const { promise: fired, resolve: fire } =
           Promise.withResolvers<boolean>();
@@ -1590,7 +1733,7 @@ export async function runProbe<T = unknown>(
         try {
           const navigation = await within(
             send("Page.navigate", { url }),
-            navTimeoutMs,
+            timeoutMs,
             timedOut
           );
           if (navigation === timedOut) {
@@ -1598,24 +1741,26 @@ export async function runProbe<T = unknown>(
               send("Page.stopLoading").catch(() => {}),
               500
             );
-            throw new Error(`goto ${url} timed out after ${navTimeoutMs}ms`);
+            throw new Error(`goto ${url} timed out after ${timeoutMs}ms`);
           }
           if (navigation.errorText)
             throw new Error(`goto ${url}: ${navigation.errorText}`);
           const { loaderId } = navigation;
-          const remaining =
-            opts.timeoutMs !== undefined
-              ? Math.max(deadline - Date.now(), 0)
-              : undefined;
+          const remaining = Math.max(deadline - Date.now(), 0);
+          // A page that never goes quiet must not spend all of a long timeoutMs.
           const settled =
             wait === "settle"
-              ? await settle(
-                  remaining !== undefined
-                    ? { ...settleOpts, timeoutMs: remaining }
-                    : settleOpts
-                )
+              ? await settle({
+                  ...settleOpts,
+                  timeoutMs: Math.min(remaining, SETTLE_MS),
+                })
               : wait !== "none" &&
-                (!loaderId || (await within(fired, remaining ?? 15000, false)));
+                (!loaderId ||
+                  (await within(
+                    fired,
+                    Math.min(remaining, opts.timeoutMs ?? 15000),
+                    false
+                  )));
           return {
             url: await evaluateValue(() => location.href, []).catch(pageUrl),
             status: network.status(loaderId),
@@ -2053,6 +2198,7 @@ export async function runProbe<T = unknown>(
         settle,
         waitFor,
         waitForResponse,
+        captureResponses,
         snapshot,
         scroll,
         screenshot,
@@ -2101,7 +2247,7 @@ export async function runProbe<T = unknown>(
         tab.sessionId = sessionId;
         const bound = await bindPage(tab.targetId, sessionId, false, true);
         tab.dispose = bound.dispose;
-        return await fn(bound.page);
+        return await fn(calls.follow(bound.page, "tab."));
       } finally {
         openTabs.delete(tab);
         await closeTab(client, tab);
@@ -2109,7 +2255,7 @@ export async function runProbe<T = unknown>(
     };
     const context: ProbeContext = {
       cdp: client,
-      ...main.page,
+      ...calls.follow(main.page),
       withTab,
     };
     let run: Probe<T>;

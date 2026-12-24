@@ -50,9 +50,8 @@ if (!(await clickTurnstileCheckbox())) throw new Error("no clickable Turnstile w
 ```
 
 The click must come after the widget has painted, exactly as for reCAPTCHA:
-input into a cross-origin frame the moment it has size does not register
-(observed live: the same click that never arrived before a settle arrived
-after one). A page-side synthetic click (`el.click()`) is untrusted and
+input into a cross-origin frame the moment it has size does not register, and
+the same click arrives once the page has settled. A page-side synthetic click (`el.click()`) is untrusted and
 Turnstile ignores it; only `Input.dispatchMouseEvent` arrives as a real one.
 
 `true` means input was dispatched. Then wait for the challenge's own success

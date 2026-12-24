@@ -15,7 +15,7 @@ description: >-
   repository's production runtime or infrastructure.
 metadata:
   author: Michael Zadra
-  version: "6.10.0"
+  version: "6.11.0"
 ---
 
 # Smart CDP
@@ -55,12 +55,13 @@ Default deadline is 120 s (`--timeout-ms`).
 
 | Context helper | Behavior |
 | --- | --- |
-| `goto(url, { wait, quietMs, timeoutMs, maxInFlight })` | Navigates (bounding `Page.navigate` itself by `timeoutMs`, 30 s default) and waits: `"settle"` (default: parsed DOM + 300 ms quiet, 5 s cap, ignoring SSE/WebSocket/Media/beacons; pass `maxInFlight: 2` on polling/ad-heavy pages), `"dom"` (`DOMContentLoaded`, fast before `waitFor`), `"load"`, or `"none"`. Returns `{ url, status, settled }` |
+| `goto(url, { wait, quietMs, timeoutMs, maxInFlight })` | Navigates and waits; `timeoutMs` (30 s) bounds the whole call. Waits: `"settle"` (default: parsed DOM + 300 ms quiet, at most 5 s whatever `timeoutMs` is, ignoring SSE/WebSocket/Media/beacons; pass `maxInFlight: 2` on polling/ad-heavy pages), `"dom"` (`DOMContentLoaded`, fast before `waitFor`), `"load"`, or `"none"`. Returns `{ url, status, settled }` |
 | `snapshot({ selector, maxText, maxElements })` | Returns `{ url, title, text, elements, iframes? }` with clean visible text (3,000 chars; skips `<script>`/`<style>`/`<noscript>`/hidden nodes), visible interactive controls (including `menuitemradio`/`menuitemcheckbox`/`slider`/`treeitem`) with semantic CSS selectors ready for `click()` (60 max), and any visible `iframes` with `sameOrigin` status |
 | `scroll(deltaY \| "bottom" \| "top" \| { x, y, to, selector })` | Scrolls immediately (`behavior: "instant"`) by a relative pixel delta (`scroll(600)` / `{ y: 600 }`) or to `"top"`/`"bottom"`, returning `{ x, y, width, height, atBottom }`; safe in hidden/background tabs (`withTab`, `--background`) where `mouseWheel` and implicit-return `window.scrollBy()` hang |
 | `evaluate(fn, ...args)` | Runs a self-contained page function with JSON args and returns its JSON value (returning a DOM element throws) |
 | `waitFor(fn, { args, timeoutMs, intervalMs })` | Event-driven on DOM mutations and page events (plus host fallback); returns the first truthy value (`true` if `fn` returns a DOM node), survives redirects/reloads, throws after `timeoutMs` (15 s) with a page preview |
-| `waitForResponse(match, { timeoutMs, body })` | Event-driven capture of the next response (including 3xx redirects) whose URL matches a string, `RegExp` or predicate `(info) => boolean`; waits for `loadingFinished` and returns `{ url, status, headers, mimeType, body, json }` (15 s default), or rejects immediately with HTTP status on CORS/network failure. Start it before the action that triggers the request |
+| `waitForResponse(match, { timeoutMs, body })` | Event-driven capture of the next response (including 3xx redirects) whose URL matches a string, `RegExp` or predicate `(info) => boolean`; waits for `loadingFinished` and returns `{ url, status, method, postData, headers, mimeType, body, json }` (15 s default), or rejects immediately with HTTP status on CORS/network failure. Start it before the action that triggers the request |
+| `captureResponses(match)` | Starts capturing every matching response, for finding or saving a page's API calls: `const api = captureResponses("/api/")` before the navigation, then `await api()` returns those finished so far, each as above, or with `error` if the request failed |
 | `settle({ quietMs, timeoutMs, maxInFlight })` | Event-driven wait for parsed DOM and at most `maxInFlight` (0) non-streaming requests open for `quietMs` (300 ms); `false` after `timeoutMs` (5 s) |
 | `withTab(async (tab) => ...)` | Opens a background tab in the same Chrome with the full page helper set (`goto`, `waitFor`, `waitForResponse`, `snapshot`, `evaluate`, `on`, `click`, `hover`, `fill`, `sleep`, ...) and closes it in `finally`; ideal for reading 3–8 URLs across distinct origins in parallel (catch errors per tab so one failure does not drop the rest). Unavailable in `--personal` |
 | `sleep(ms)` | Pauses for `ms` milliseconds (available at top level and on `tab.sleep`); use only for deliberate pacing or scroll dwell inside loops, never instead of `waitFor`, `waitForResponse` or `settle` |

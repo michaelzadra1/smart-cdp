@@ -29,6 +29,9 @@ the confirmed ones in this repo and advance the local audit watermark.
   runs past the sync wait window, `transcript.jsonl` records only the
   background-task notice; the extractor inlines referenced `task-*.log` files
   automatically.
+- **A probe that succeeded can still show a defect.** Compare each call's
+  `took Ns` with the timeouts in its code: a time that matches one is a wait
+  that never ended, and only its duration shows it.
 - **Keep the watermark out of git.** State lives per machine in
   `~/.local/state/smart-cdp-audit/state.json` (overridable with `--state` or
   `SMART_CDP_AUDIT_STATE`), falling back to `git log -1 --format=%cI` on the

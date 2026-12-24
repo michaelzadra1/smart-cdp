@@ -83,16 +83,15 @@ export interface CdpClient extends DomainApi {
   once<S extends string>(event: S, listener: Listener<S>): void;
   off(event: string, listener: (...args: never[]) => void): void;
   /** Commands sent but not yet answered, for shutdown diagnostics. */
-  unanswered(): string[];
+  unanswered(): { method: string; sessionId?: string }[];
   close(): Promise<void>;
   /** Hands over the open socket, for a caller that relays raw CDP. */
   release(): Bun.WebSocket;
 }
 
 interface Pending {
-  label: string;
   method: string;
-  browserLevel: boolean;
+  sessionId?: string;
   resolve: (result: unknown) => void;
   reject: (err: Error) => void;
 }
@@ -134,12 +133,10 @@ class Connection {
     if (method === "Target.createTarget")
       params = { background: true, ...params };
     const id = this.nextId++;
-    const label = sessionId ? `${method} (session ${sessionId})` : method;
     const { promise, resolve, reject } = Promise.withResolvers<unknown>();
     this.pending.set(id, {
-      label,
       method,
-      browserLevel: !sessionId,
+      sessionId,
       resolve,
       reject,
     });
@@ -165,8 +162,11 @@ class Connection {
     this.listeners.get(event)?.delete(listener);
   }
 
-  unanswered(): string[] {
-    return [...this.pending.values()].map(({ label }) => label);
+  unanswered() {
+    return [...this.pending.values()].map(({ method, sessionId }) => ({
+      method,
+      sessionId,
+    }));
   }
 
   async close(): Promise<void> {
@@ -199,7 +199,7 @@ class Connection {
       if (message.error) {
         const { code, message: text, data: detail } = message.error;
         const hint =
-          pending.browserLevel &&
+          !pending.sessionId &&
           code === -32601 &&
           PAGE_DOMAIN.test(pending.method)
             ? " (browser-level cdp has no page session — use page-scoped send(...) or pass sessionId as cdp.send's 3rd arg)"

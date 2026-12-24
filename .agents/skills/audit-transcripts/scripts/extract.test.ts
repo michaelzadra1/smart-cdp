@@ -7,7 +7,30 @@ import {
   markAudit,
   readAuditState,
   resolveSince,
+  runsProbe,
 } from "./extract";
+
+test("runsProbe counts commands that run smart-cdp's probe.ts, not ones that read or mention a probe.ts", () => {
+  const runs = [
+    "bun smart-cdp/scripts/probe.ts --once <<'JS'\nreturn 1\nJS",
+    'cd /tmp; bun "$SKILL/scripts/probe.ts" --once -e "return 1"',
+    "bun --env-file .env ~/.claude/skills/smart-cdp/scripts/probe.ts --once",
+    "bun \\\n  smart-cdp/scripts/probe.ts --once",
+    'P="/skills/smart-cdp/scripts/probe.ts"\nbun "$P" --once',
+    "P=/skills/smart-cdp/scripts/probe.ts; bun run $P --once",
+  ];
+  const others = [
+    "cat smart-cdp/scripts/probe.ts",
+    "bun test && grep -n click smart-cdp/scripts/probe.ts",
+    "bun check smart-cdp/scripts/probe.ts",
+    "cat > probe.ts <<'E'\nexport {}\nE\nbun probe.ts",
+    "bun scripts/member.probe.ts",
+    "P=/skills/smart-cdp/scripts/probe.ts; wc -l $P",
+    undefined,
+  ];
+  expect(runs.filter((command) => !runsProbe(command))).toEqual([]);
+  expect(others.filter(runsProbe)).toEqual([]);
+});
 
 test("resolveSince falls back to git-head, then uses saved watermark state, and honors --since overrides", async () => {
   const dir = await mkdtemp(join(tmpdir(), "smart-cdp-audit-state-"));
@@ -165,6 +188,31 @@ test("extractTranscripts filters per-event timestamps, resolves full commands an
       })}\n`
     );
 
+    // A session that reads smart-cdp's source, with no probe run.
+    await writeFile(
+      join(claudeDir, "proj-a", "sess-reader.jsonl"),
+      `${JSON.stringify({
+        type: "assistant",
+        timestamp: "2026-12-21T12:00:00Z",
+        message: {
+          content: [
+            {
+              type: "tool_use",
+              id: "read",
+              name: "Read",
+              input: { file_path: "/x/smart-cdp/scripts/probe.ts" },
+            },
+            {
+              type: "tool_use",
+              id: "grep",
+              name: "Bash",
+              input: { command: "grep -n click smart-cdp/scripts/probe.ts" },
+            },
+          ],
+        },
+      })}\n`
+    );
+
     // Antigravity session with truncated command + backgrounded task log containing an error.
     const agyCompact = [
       JSON.stringify({
@@ -294,6 +342,7 @@ test("extractTranscripts filters per-event timestamps, resolves full commands an
 
     const claudeMd = await readFile(claudeSession?.outFile ?? "", "utf8");
     expect(claudeMd).toContain('await click("#go")');
+    expect(claudeMd).toContain("took 10.0s, is_error=true");
     expect(claudeMd).not.toContain("OLD_ERROR_SHOULD_NOT_APPEAR");
 
     const agyMd = await readFile(agySession?.outFile ?? "", "utf8");
