@@ -811,6 +811,18 @@ test("a personal session drives one extension tab until released", async () => {
     expect(otherProfile.stderr).toMatch(
       /Alex \(Work\) profile\. To continue in it, leave out --personal-profile/
     );
+    const otherIdle = await cli(
+      "return 1;",
+      ["--session", id ?? "", "--personal", "--idle-ms", "0"],
+      probe,
+      [],
+      env
+    );
+    expect(otherIdle.status).toBe(1);
+    expect(otherIdle.stderr).toMatch(
+      /Alex \(Work\) profile with --idle-ms \d+\. To continue in it, leave out --idle-ms/
+    );
+    expect(otherIdle.stderr).not.toContain("undefined");
   } finally {
     const released = await cli("", ["--end-session", id ?? ""]);
     expect(released.stderr).toMatch(/closed its tab in your Chrome/);
@@ -2921,5 +2933,107 @@ test("audit improvements: goto Page.navigate timeout, click({text}) cursor:point
   } finally {
     for (const r of pendingResponses) r.destroy();
     await close(server);
+  }
+}, 30000);
+
+test("captureErrors works synchronously without await and screenshot({ selector }) clips a single element", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "smart-cdp-v612-"));
+  const server = await serve((req, res) => {
+    if (req.url === "/fail-503") {
+      res.statusCode = 503;
+      res.end("down");
+      return;
+    }
+    res.setHeader("Content-Type", "text/html");
+    res.end(`<!doctype html>
+      <html>
+        <body style="margin:0">
+          <div class="card" style="display:none">hidden duplicate</div>
+          <div style="height:1200px">spacer</div>
+          <div class="card" id="target-card" style="width:240px;height:120px;background:#2563eb;color:#fff">Visible card</div>
+          <div id="zero" style="width:0;height:0"></div>
+          <script>
+            window.__trigger = async () => {
+              console.warn("soft-warn");
+              console.error("hard-err");
+              await fetch("/fail-503");
+              setTimeout(() => { throw new Error("async-boom"); }, 0);
+            };
+          </script>
+        </body>
+      </html>`);
+  });
+
+  try {
+    const base = `http://127.0.0.1:${portOf(server)}`;
+    const shotPath = join(dir, "card.png");
+    const result = await runProbe(
+      parseOptions(["--once"]),
+      async ({ goto, evaluate, screenshot, captureErrors, sleep }) => {
+        const message = (e: unknown) => (e as Error).message;
+        // Calling captureErrors() without `await` returns a live string[].
+        const syncErrors = captureErrors({ warnings: true, network: true });
+        const awaitedErrors = await captureErrors();
+        const isArrayBefore = Array.isArray(syncErrors);
+        await goto(base);
+        await evaluate(() =>
+          (window as unknown as { __trigger: () => Promise<void> }).__trigger()
+        );
+        await sleep(50);
+
+        const dpr = await evaluate(() => window.devicePixelRatio);
+        const saved = await screenshot(shotPath, { selector: ".card" });
+        const bothErr = await screenshot(join(dir, "both.png"), {
+          fullPage: true,
+          selector: "#target-card",
+        }).catch(message);
+        const missingErr = await screenshot(join(dir, "missing.png"), {
+          selector: "#does-not-exist",
+        }).catch(message);
+        const zeroErr = await screenshot(join(dir, "zero.png"), {
+          selector: "#zero",
+        }).catch(message);
+
+        return {
+          isArrayBefore,
+          syncErrors: [...syncErrors],
+          awaitedErrors: [...awaitedErrors],
+          dpr,
+          saved,
+          bothErr,
+          missingErr,
+          zeroErr,
+        };
+      }
+    );
+
+    expect(result.isArrayBefore).toBe(true);
+    expect(result.syncErrors.some((e) => e.includes("[warn] soft-warn"))).toBe(
+      true
+    );
+    expect(result.syncErrors.some((e) => e.includes("hard-err"))).toBe(true);
+    expect(
+      result.syncErrors.some(
+        (e) => e.includes("[HTTP 503] GET") && e.includes("/fail-503")
+      )
+    ).toBe(true);
+    expect(result.syncErrors.some((e) => e.includes("async-boom"))).toBe(true);
+    expect(result.awaitedErrors.some((e) => e.includes("hard-err"))).toBe(true);
+
+    expect(result.saved).toBe(shotPath);
+    const png = Buffer.from(await Bun.file(shotPath).arrayBuffer());
+    // PNG IHDR signature + exact 240x120 CSS-pixel element dimensions in device pixels.
+    expect(
+      png.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))
+    ).toBe(true);
+    expect(png.readUInt32BE(16)).toBe(Math.round(240 * result.dpr));
+    expect(png.readUInt32BE(20)).toBe(Math.round(120 * result.dpr));
+
+    expect(result.bothErr).toContain("choose either fullPage or selector");
+    expect(result.missingErr).toContain("matched no element");
+    expect(result.zeroErr).toContain("with no size");
+  } finally {
+    await close(server);
+    await rm(dir, { recursive: true, force: true });
   }
 }, 30000);

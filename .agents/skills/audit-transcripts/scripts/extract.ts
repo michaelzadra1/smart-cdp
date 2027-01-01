@@ -250,21 +250,42 @@ export function runsProbe(command: unknown): command is string {
   ).test(line);
 }
 
+async function mapPool<T, R>(
+  items: T[],
+  limit: number,
+  fn: (item: T) => Promise<R>
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const idx = next++;
+      results[idx] = await fn(items[idx] as T);
+    }
+  };
+  await Promise.all(
+    Array.from({ length: Math.min(limit, items.length) }, worker)
+  );
+  return results;
+}
+
 async function walkJsonlFiles(dir: string): Promise<string[]> {
-  const files: string[] = [];
   let entries: Dirent[];
   try {
     entries = await readdir(dir, { withFileTypes: true });
   } catch {
-    return files;
+    return [];
   }
+  const files: string[] = [];
+  const subdirs: string[] = [];
   for (const entry of entries) {
     const full = join(dir, entry.name);
-    if (entry.isDirectory()) {
-      files.push(...(await walkJsonlFiles(full)));
-    } else if (entry.isFile() && entry.name.endsWith(".jsonl")) {
-      files.push(full);
-    }
+    if (entry.isDirectory()) subdirs.push(full);
+    else if (entry.isFile() && entry.name.endsWith(".jsonl")) files.push(full);
+  }
+  if (subdirs.length) {
+    const nested = await Promise.all(subdirs.map(walkJsonlFiles));
+    for (const group of nested) files.push(...group);
   }
   return files;
 }
@@ -423,7 +444,8 @@ type AgyEvent = AgyToolCall | AgyToolResult | AgyNote;
 
 async function parseAgyTranscript(
   transcriptPath: string,
-  sinceMs: number
+  sinceMs: number,
+  preloadedRaw?: string
 ): Promise<{
   firstUser: string;
   events: AgyEvent[];
@@ -431,7 +453,7 @@ async function parseAgyTranscript(
   errors: number;
   taskLogsResolved: number;
 }> {
-  const raw = await readFile(transcriptPath, "utf8");
+  const raw = preloadedRaw ?? (await readFile(transcriptPath, "utf8"));
   const rows: Record<string, unknown>[] = [];
   for (const line of raw.split("\n")) {
     if (!line.trim()) continue;
@@ -706,56 +728,69 @@ export async function extractTranscripts({
   const sessions: ExtractedSession[] = [];
 
   // 1. Scan Claude Code transcripts
-  const claudeFiles = await walkJsonlFiles(claudeDir);
-  const claudeCandidates: { mtimeMs: number; path: string }[] = [];
-  for (const filePath of claudeFiles) {
-    if (isExcluded(filePath)) continue;
-    let st: Awaited<ReturnType<typeof stat>>;
-    try {
-      st = await stat(filePath);
-    } catch {
-      continue;
-    }
-    if (st.mtimeMs < resolved.sinceMs) continue;
-    claudeCandidates.push({ mtimeMs: st.mtimeMs, path: filePath });
-  }
-  claudeCandidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  const claudeFiles = (await walkJsonlFiles(claudeDir)).filter(
+    (filePath) => !isExcluded(filePath)
+  );
+  const claudeCandidates = (
+    await mapPool(claudeFiles, 32, async (filePath) => {
+      try {
+        const st = await stat(filePath);
+        return st.mtimeMs >= resolved.sinceMs
+          ? { mtimeMs: st.mtimeMs, path: filePath }
+          : null;
+      } catch {
+        return null;
+      }
+    })
+  )
+    .filter((item): item is { mtimeMs: number; path: string } => item !== null)
+    .sort((a, b) => b.mtimeMs - a.mtimeMs);
 
-  let claudeIdx = 0;
-  for (const item of claudeCandidates) {
-    let raw: string;
-    try {
-      raw = await readFile(item.path, "utf8");
-    } catch {
-      continue;
-    }
-    if (!PROBE_MARKER.test(raw)) continue;
-    const parsed = parseClaudeTranscript(raw, resolved.sinceMs);
-    if (parsed.probeCalls === 0) continue;
-    const rel = relative(claudeDir, item.path);
-    const id = basename(item.path, ".jsonl");
-    const modifiedAt = new Date(item.mtimeMs).toISOString();
-    const outFile = join(
-      targetDir,
-      `claude_${String(claudeIdx++).padStart(2, "0")}_${id.slice(0, 12)}.md`
-    );
-    await writeFile(
-      outFile,
-      renderClaudeMarkdown(rel, modifiedAt, resolved.since, parsed),
-      "utf8"
-    );
-    sessions.push({
-      source: "claude",
-      id,
-      label: rel,
-      modifiedAt,
-      probeCalls: parsed.probeCalls,
-      errorLike: parsed.errors,
-      taskLogsResolved: 0,
-      firstUser: parsed.firstUser,
-      outFile,
-    });
-  }
+  const claudeParsed = (
+    await mapPool(claudeCandidates, 16, async (item) => {
+      let raw: string;
+      try {
+        raw = await readFile(item.path, "utf8");
+      } catch {
+        return null;
+      }
+      if (!PROBE_MARKER.test(raw)) return null;
+      const parsed = parseClaudeTranscript(raw, resolved.sinceMs);
+      if (parsed.probeCalls === 0) return null;
+      return { item, parsed };
+    })
+  ).filter((entry) => entry !== null);
+
+  await Promise.all(
+    claudeParsed.map(async ({ item, parsed }, idx) => {
+      const rel = relative(claudeDir, item.path);
+      const id = basename(item.path, ".jsonl");
+      const modifiedAt = new Date(item.mtimeMs).toISOString();
+      const outFile = join(
+        targetDir,
+        `claude_${String(idx).padStart(2, "0")}_${id.slice(0, 12)}.md`
+      );
+      await writeFile(
+        outFile,
+        renderClaudeMarkdown(rel, modifiedAt, resolved.since, parsed),
+        "utf8"
+      );
+      sessions.push({
+        source: "claude",
+        id,
+        label: rel,
+        modifiedAt,
+        probeCalls: parsed.probeCalls,
+        errorLike: parsed.errors,
+        taskLogsResolved: 0,
+        firstUser: parsed.firstUser,
+        outFile,
+      });
+    })
+  );
+  sessions.sort((a, b) =>
+    basename(a.outFile).localeCompare(basename(b.outFile))
+  );
 
   // 2. Scan Antigravity transcripts (transcript.jsonl only, skipping chunks/duplicates)
   let agyEntries: Dirent[] = [];
@@ -764,65 +799,76 @@ export async function extractTranscripts({
   } catch {
     agyEntries = [];
   }
-  const agyCandidates: { mtimeMs: number; convId: string; path: string }[] = [];
-  for (const entry of agyEntries) {
-    if (!entry.isDirectory()) continue;
-    if (isExcluded(entry.name)) continue;
-    const transcriptPath = join(
-      agyDir,
-      entry.name,
-      ".system_generated",
-      "logs",
-      "transcript.jsonl"
-    );
-    let st: Awaited<ReturnType<typeof stat>>;
-    try {
-      st = await stat(transcriptPath);
-    } catch {
-      continue;
-    }
-    if (st.mtimeMs < resolved.sinceMs) continue;
-    agyCandidates.push({
-      mtimeMs: st.mtimeMs,
-      convId: entry.name,
-      path: transcriptPath,
-    });
-  }
-  agyCandidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  const agyDirs = agyEntries.filter(
+    (entry) => entry.isDirectory() && !isExcluded(entry.name)
+  );
+  const agyCandidates = (
+    await mapPool(agyDirs, 32, async (entry) => {
+      const transcriptPath = join(
+        agyDir,
+        entry.name,
+        ".system_generated",
+        "logs",
+        "transcript.jsonl"
+      );
+      try {
+        const st = await stat(transcriptPath);
+        return st.mtimeMs >= resolved.sinceMs
+          ? { mtimeMs: st.mtimeMs, convId: entry.name, path: transcriptPath }
+          : null;
+      } catch {
+        return null;
+      }
+    })
+  )
+    .filter(
+      (item): item is { mtimeMs: number; convId: string; path: string } =>
+        item !== null
+    )
+    .sort((a, b) => b.mtimeMs - a.mtimeMs);
 
-  let agyIdx = 0;
-  for (const item of agyCandidates) {
-    let raw: string;
-    try {
-      raw = await readFile(item.path, "utf8");
-    } catch {
-      continue;
-    }
-    if (!PROBE_MARKER.test(raw)) continue;
-    const parsed = await parseAgyTranscript(item.path, resolved.sinceMs);
-    if (parsed.probeCalls === 0) continue;
-    const modifiedAt = new Date(item.mtimeMs).toISOString();
-    const outFile = join(
-      targetDir,
-      `agy_${String(agyIdx++).padStart(2, "0")}_${item.convId.slice(0, 12)}.md`
-    );
-    await writeFile(
-      outFile,
-      renderAgyMarkdown(item.convId, modifiedAt, resolved.since, parsed),
-      "utf8"
-    );
-    sessions.push({
-      source: "antigravity",
-      id: item.convId,
-      label: item.convId,
-      modifiedAt,
-      probeCalls: parsed.probeCalls,
-      errorLike: parsed.errors,
-      taskLogsResolved: parsed.taskLogsResolved,
-      firstUser: parsed.firstUser,
-      outFile,
-    });
-  }
+  const agyParsed = (
+    await mapPool(agyCandidates, 16, async (item) => {
+      let raw: string;
+      try {
+        raw = await readFile(item.path, "utf8");
+      } catch {
+        return null;
+      }
+      if (!PROBE_MARKER.test(raw)) return null;
+      const parsed = await parseAgyTranscript(item.path, resolved.sinceMs, raw);
+      if (parsed.probeCalls === 0) return null;
+      return { item, parsed };
+    })
+  ).filter((entry) => entry !== null);
+
+  const agySessions: ExtractedSession[] = new Array(agyParsed.length);
+  await Promise.all(
+    agyParsed.map(async ({ item, parsed }, idx) => {
+      const modifiedAt = new Date(item.mtimeMs).toISOString();
+      const outFile = join(
+        targetDir,
+        `agy_${String(idx).padStart(2, "0")}_${item.convId.slice(0, 12)}.md`
+      );
+      await writeFile(
+        outFile,
+        renderAgyMarkdown(item.convId, modifiedAt, resolved.since, parsed),
+        "utf8"
+      );
+      agySessions[idx] = {
+        source: "antigravity",
+        id: item.convId,
+        label: item.convId,
+        modifiedAt,
+        probeCalls: parsed.probeCalls,
+        errorLike: parsed.errors,
+        taskLogsResolved: parsed.taskLogsResolved,
+        firstUser: parsed.firstUser,
+        outFile,
+      };
+    })
+  );
+  sessions.push(...agySessions);
 
   const summary: ExtractSummary = {
     since: resolved.since,

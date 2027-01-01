@@ -15,7 +15,7 @@ description: >-
   repository's production runtime or infrastructure.
 metadata:
   author: Michael Zadra
-  version: "6.11.0"
+  version: "6.12.0"
 ---
 
 # Smart CDP
@@ -66,10 +66,10 @@ Default deadline is 120 s (`--timeout-ms`).
 | `withTab(async (tab) => ...)` | Opens a background tab in the same Chrome with the full page helper set (`goto`, `waitFor`, `waitForResponse`, `snapshot`, `evaluate`, `on`, `click`, `hover`, `fill`, `sleep`, ...) and closes it in `finally`; ideal for reading 3–8 URLs across distinct origins in parallel (catch errors per tab so one failure does not drop the rest). Unavailable in `--personal` |
 | `sleep(ms)` | Pauses for `ms` milliseconds (available at top level and on `tab.sleep`); use only for deliberate pacing or scroll dwell inside loops, never instead of `waitFor`, `waitForResponse` or `settle` |
 | `click`, `hover`, `fill`, `type`, `press` | Trusted CDP input; see [Acting on a page](#acting-on-a-page) |
-| `screenshot(path, { fullPage })` | Captures `.png`, `.jpg` or `.webp` (creating parent dirs) and returns its absolute path. The image is in device pixels (2× on Retina): before `click({ x, y })`, divide image coordinates by image width ÷ `innerWidth` |
+| `screenshot(path, { fullPage, selector })` | Captures `.png`, `.jpg` or `.webp` of the viewport, full page, or one CSS `selector` (creating parent dirs) and returns its absolute path. The image is in device pixels (2× on Retina): before `click({ x, y })`, divide image coordinates by image width ÷ `innerWidth` |
 | `download(url, path, { disableCache })` | Downloads a URL through Chrome's authenticated network stack (with page cookies, bypassing CORS) directly to disk; returns `{ path, status, bytes, headers }` (works in isolated Chrome, `--personal` and `--app`) |
 | `setViewport(w, h, { deviceScaleFactor, mobile })` | Sets viewport metrics via `Emulation.setDeviceMetricsOverride` (also accepts `{ width, height, deviceScaleFactor, mobile }`, or `setViewport(null)` to clear the override) |
-| `captureErrors({ warnings, network })` | Opt-in: enables `Runtime` and returns a live `string[]` of uncaught exceptions and `console.error` calls (plus `console.warn` when `warnings: true`, and HTTP `>= 400` / failed network requests when `network: true`) |
+| `captureErrors({ warnings, network })` | Opt-in: enables `Runtime` and synchronously returns a live `string[]` of uncaught exceptions and `console.error` calls (plus `console.warn` when `warnings: true`, and HTTP `>= 400` / failed network requests when `network: true`; works with or without `await`) |
 | `send(method, params)`, `on(event, fn)` | Sends any CDP command to the bound page, or subscribes to a page-scoped CDP event (returns unsubscribe, auto-cleans on exit; `Network` and `Page` are already enabled) |
 | `cdp`, `sessionId`, `targetId` | Browser-level CDP client and page IDs for events, targets and popups ([PROTOCOL.md](references/PROTOCOL.md)) |
 | `clickRecaptchaCheckbox`, `clickTurnstileCheckbox`, `holdPressAndHoldButton` | Handles visible challenges ([CAPTCHA.md](references/CAPTCHA.md)) |
@@ -110,13 +110,25 @@ probes ([LIFECYCLE.md](references/LIFECYCLE.md#signing-in)).
   only inside a loop whose body is the work (scroll dwell, pacing requests to a
   rate-limited origin).
 - **Parallelize across origins, serialize sensitive ones, and isolate tab
-  errors.** Fan out URLs across distinct origins in parallel inside one probe
-  with `Promise.all(urls.map((u) => withTab(async (tab) => ...).catch((e) => ({ url: u, error: e.message }))))`
-  so one timeout or block does not discard the other tabs' results. Against the
-  same origin — especially search engines or bot-sensitive sites in a fresh
-  browser — parallel tabs often trigger concurrent-burst blocks ("unusual
-  traffic", 403/Access Denied); read those sequentially with short `sleep()`
-  pauses instead.
+  errors.** Do not loop sequentially (`for (const u of urls) await goto(u)`)
+  over unrelated URLs: fan out across distinct origins in batches of 5–8 inside
+  one probe with `withTab` (5–10× faster in practice) and catch per tab so one
+  timeout or block never drops the rest:
+  ```js
+  const results = [];
+  for (let i = 0; i < urls.length; i += 6) {
+    results.push(...await Promise.all(urls.slice(i, i + 6).map((url) =>
+      withTab(async (tab) => {
+        const g = await tab.goto(url, { wait: "settle", timeoutMs: 20000 });
+        return { url: g.url, status: g.status, ...(await tab.snapshot({ maxText: 2000, maxElements: 10 })) };
+      }).catch((e) => ({ url, error: e.message }))
+    )));
+  }
+  ```
+  Against the same origin — especially search engines or bot-sensitive sites in
+  a fresh browser — parallel tabs often trigger concurrent-burst blocks
+  ("unusual traffic", 403/Access Denied); read those sequentially with short
+  `sleep()` pauses instead.
 - **Inspect once with `snapshot()`, then batch the step.** On an unfamiliar
   page, call `goto(url)` + `return await snapshot()` to get compact text and
   exact `click()` selectors instead of writing ad-hoc DOM queries or guessing
@@ -182,12 +194,15 @@ a time per session; idle sessions close after 30 minutes (`--idle-ms`, `0` keeps
 open).
 
 End sessions when done (unless the user asked to keep the window open): use
-**`--once`** for any single-probe run so it always closes on exit—even on error
-or timeout (works with isolated Chrome, `--personal` and `--app`). For a
-multi-probe `--session <id>`, add **`--release`** to your final probe to close
-the browser once it succeeds (keeps it on failure), or run
-`--end-session <id>` **with no other flags** (no `--personal`, `--session` or
-`--app`).
+**`--once`** only when a single probe finishes the task — it always closes on
+exit, even on error or timeout (works with isolated Chrome, `--personal` and
+`--app`). Whenever you will inspect, click, screenshot, or iterate on the same
+site or local app across multiple probes (or keep a login alive), claim one
+**`--session <id>`** and reuse it across probes instead of launching a fresh
+`--once` Chrome each time (saves ~2–3 s cold launch and re-login per probe);
+add **`--release`** to your final probe to close the browser once it succeeds
+(keeps it on failure), or run `--end-session <id>` **with no other flags** (no
+`--personal`, `--session` or `--app`).
 
 Each probe gets fresh CDP sessions, so enabled domains and `Fetch.enable` reset
 between probes. Details: [LIFECYCLE.md](references/LIFECYCLE.md#claimed-browsers).

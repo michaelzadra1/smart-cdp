@@ -817,3 +817,44 @@ export function scrollInPage(
     atBottom: window.scrollY + window.innerHeight >= doc.scrollHeight - 2,
   };
 }
+
+/** Page-space clip geometry returned by elementClipInPage(). */
+export type ElementClip = {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  scale: number;
+};
+
+/**
+ * In page: returns the page-space bounding box of the first visible element
+ * matching `selector` for Page.captureScreenshot, or `{ miss }` when missing
+ * or zero-sized.
+ */
+export function elementClipInPage(
+  selector: string
+): ElementClip | { miss: string } {
+  const all = document.querySelectorAll(selector);
+  let el: Element | null = null;
+  for (const candidate of all) {
+    const r = candidate.getBoundingClientRect();
+    if (r.width > 0 && r.height > 0) {
+      el = candidate;
+      break;
+    }
+  }
+  el ??= all[0] ?? null;
+  if (!el) return { miss: "matched no element" };
+  const rect = el.getBoundingClientRect();
+  if (!rect.width || !rect.height) {
+    return { miss: `matched <${el.tagName.toLowerCase()}> with no size` };
+  }
+  return {
+    x: rect.x + window.scrollX,
+    y: rect.y + window.scrollY,
+    width: rect.width,
+    height: rect.height,
+    scale: 1,
+  };
+}

@@ -308,7 +308,7 @@ export async function launchBrowser({
       try {
         endpoint = await browserEndpoint(port);
       } catch {
-        await delay(20, undefined, { signal }).catch(() => {});
+        await delay(10, undefined, { signal }).catch(() => {});
       }
     }
     // The reserved port was briefly free: prove the endpoint is our child.
