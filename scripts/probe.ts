@@ -28,6 +28,8 @@ import {
 import { electronApp } from "./electron";
 import {
   changedInPage,
+  type ElementClip,
+  elementClipInPage,
   findByTextInPage,
   inPageCall,
   type PageSnapshot,
@@ -223,10 +225,10 @@ export type Scroll = (
   target?: number | "top" | "bottom" | ScrollOptions
 ) => Promise<ScrollResult>;
 
-/** Saves a .png, .jpg or .webp of the viewport, or the full page; returns the path. */
+/** Saves a .png, .jpg or .webp of the viewport, full page, or one element; returns the path. */
 export type Screenshot = (
   path: string,
-  options?: { fullPage?: boolean }
+  options?: { fullPage?: boolean; selector?: string }
 ) => Promise<string>;
 
 export type DownloadOptions = { disableCache?: boolean };
@@ -264,10 +266,8 @@ export type SetViewport = {
 
 type CaptureErrorsOptions = { warnings?: boolean; network?: boolean };
 
-/** Opt-in: enables Runtime and collects uncaught page exceptions + console errors (plus optional warnings/HTTP >=400 network failures) into the returned array. */
-export type CaptureErrors = (
-  options?: CaptureErrorsOptions
-) => Promise<string[]>;
+/** Opt-in: enables Runtime and returns a live string[] of uncaught page exceptions + console errors (plus optional warnings/HTTP >=400 network failures). Synchronous — works with or without await. */
+export type CaptureErrors = (options?: CaptureErrorsOptions) => string[];
 
 /** Page-bound helpers shared by the main tab and any background tab opened with `withTab`. */
 export type PageContext = {
@@ -434,14 +434,14 @@ text plus visible interactive elements with verified CSS selectors for click().
 scroll(deltaY | "top" | "bottom" | { x, y, to, selector }) scrolls immediately
 by a relative pixel delta (e.g. scroll(600)) or to "top"/"bottom", and returns
 { x, y, width, height, atBottom }.
-screenshot(path, { fullPage }) saves a .png, .jpg or .webp, creating its folder,
-and returns its path.
+screenshot(path, { fullPage, selector }) saves a .png, .jpg or .webp of the
+viewport, full page, or one CSS selector, creating its folder, and returns its path.
 setViewport(width, height, { deviceScaleFactor = 1, mobile = false }),
 setViewport({ width, height, deviceScaleFactor, mobile }), or setViewport(null)
 sets or clears viewport metrics.
 captureErrors({ warnings = false, network = false }) opts into Runtime.enable
-and returns a live string[] of uncaught exceptions and console errors (plus
-warnings and HTTP >=400 / failed network requests when requested).
+and synchronously returns a live string[] of uncaught exceptions and console
+errors (plus warnings and HTTP >=400 / failed network requests when requested).
 waitFor(fn, { args, timeoutMs = 15000, intervalMs = 250 }) returns fn's first truthy
 value (true for a matched DOM node), event-driven on DOM/page changes with host
 fallback; survives redirects.
@@ -782,6 +782,24 @@ async function sessionState(options: ProbeOptions) {
           `To continue in it, leave out --personal-profile. To use ${wanted}, ` +
           `release it with --end-session ${name} or use another name`
       );
+    if (live.personal) {
+      if (options["idle-ms"] !== undefined && options.idle !== live.idleMs)
+        throw new Error(
+          `Session ${name} is a tab in your Chrome's ${live.personal.name} profile ` +
+            `with --idle-ms ${live.idleMs}. To continue in it, leave out --idle-ms. ` +
+            `To start over, release it with --end-session ${name} or use another name`
+        );
+      return live;
+    }
+    if (live.app) {
+      if (options["idle-ms"] !== undefined && options.idle !== live.idleMs)
+        throw new Error(
+          `Session ${name} is a copy of ${live.app.name} with --idle-ms ${live.idleMs}. ` +
+            `To continue in it, leave out --idle-ms. To start over, release it with ` +
+            `--end-session ${name} or use another name`
+        );
+      return live;
+    }
     if (
       Boolean(options.headless) !== Boolean(live.headless) ||
       (profile && profile !== live.profile) ||
@@ -1171,6 +1189,7 @@ export async function runProbe<T = unknown>(
       throw error;
     }
     const client = cdp;
+    let downloadReady: Promise<unknown> | undefined;
     if (chrome) {
       const launched = chrome;
       client.on("Browser.downloadWillBegin", (event) =>
@@ -1179,7 +1198,9 @@ export async function runProbe<T = unknown>(
       client.on("Browser.downloadProgress", (event) =>
         trackDownload(launched, event)
       );
-      await client.Browser.setDownloadBehavior(profileDownloads(launched));
+      downloadReady = client.Browser.setDownloadBehavior(
+        profileDownloads(launched)
+      );
     }
     // Without this, a lost browser reads as a hang until the probe deadline.
     void client.closed.then(async () => {
@@ -1203,20 +1224,23 @@ export async function runProbe<T = unknown>(
     // warm probe; fall back to sessionTab only if that tab was closed.
     const personal = session?.personal ? session : undefined;
     const recorded = session?.targetId;
-    const { targetId, sessionId } = personal?.sessionId
-      ? {
-          targetId: options.target ?? personal.targetId ?? "",
-          sessionId: personal.sessionId,
-        }
-      : options.target
-        ? await attach(client, options.target)
-        : session
-          ? await attach(client, recorded ?? "").catch(async () =>
-              attach(client, await sessionTab(client, recorded))
-            )
-          : await client.Target.createTarget({ url: "about:blank" }).then(
-              (created) => attach(client, created.targetId)
-            );
+    const [{ targetId, sessionId }] = await Promise.all([
+      personal?.sessionId
+        ? Promise.resolve({
+            targetId: options.target ?? personal.targetId ?? "",
+            sessionId: personal.sessionId,
+          })
+        : options.target
+          ? attach(client, options.target)
+          : session
+            ? attach(client, recorded ?? "").catch(async () =>
+                attach(client, await sessionTab(client, recorded))
+              )
+            : client.Target.createTarget({ url: "about:blank" }).then(
+                (created) => attach(client, created.targetId)
+              ),
+      downloadReady,
+    ]);
     // Builds all page-bound helpers for a target session (both the main tab
     // and any background tab opened with `withTab`). `dispose` cleans up all
     // CDP listeners registered on `client` for that session.
@@ -1225,12 +1249,17 @@ export async function runProbe<T = unknown>(
       boundSessionId: string,
       isPersonal: boolean,
       emulateFocus = false
-    ): Promise<{ page: PageContext; dispose: () => void }> => {
+    ): Promise<{
+      page: PageContext;
+      dispose: () => void;
+      flush: () => Promise<void>;
+    }> => {
       boundSessions.add(boundSessionId);
       const send: Send = (method, params) =>
         client.send(method, params ?? {}, boundSessionId);
       const disposers = new Set<() => void>();
       let pointer: { x: number; y: number } | undefined;
+      let runtimeEnable: Promise<unknown> | undefined;
       const on: OnEvent = (event, listener) => {
         const scoped = `${event}.${boundSessionId}`;
         const wrapped = (params: unknown) => listener(params as never);
@@ -1809,18 +1838,38 @@ export async function runProbe<T = unknown>(
         )) as ScrollResult;
       };
       const screenshot: Screenshot = async (path, opts = {}) => {
-        knownOptions("screenshot", opts, ["fullPage"]);
+        knownOptions("screenshot", opts, ["fullPage", "selector"]);
+        if (opts.fullPage && opts.selector !== undefined)
+          throw new Error(
+            "screenshot: choose either fullPage or selector, not both"
+          );
         const format = SCREENSHOT_FORMATS[extname(path).toLowerCase()];
         if (!format)
           throw new Error(
             `screenshot: ${path} must end in ${Object.keys(SCREENSHOT_FORMATS).join(", ")}`
           );
-        const clip = opts.fullPage
-          ? {
-              ...(await send("Page.getLayoutMetrics")).cssContentSize,
-              scale: 1,
-            }
-          : undefined;
+        let clip: ElementClip | undefined;
+        if (opts.fullPage) {
+          const size = (await send("Page.getLayoutMetrics")).cssContentSize;
+          clip = {
+            x: 0,
+            y: 0,
+            width: size.width,
+            height: size.height,
+            scale: 1,
+          };
+        } else if (opts.selector !== undefined) {
+          if (typeof opts.selector !== "string" || !opts.selector.trim())
+            throw new TypeError(
+              "screenshot: selector must be a non-empty CSS selector string"
+            );
+          const box = (await evaluateOnce(
+            inPageCall(elementClipInPage, opts.selector)
+          )) as ElementClip | { miss: string };
+          if ("miss" in box)
+            throw new Error(`screenshot: ${opts.selector} ${box.miss}`);
+          clip = box;
+        }
         const file = resolve(path);
         const { data } = await send("Page.captureScreenshot", {
           format,
@@ -1939,10 +1988,9 @@ export async function runProbe<T = unknown>(
           mobile,
         });
       };
-      const captureErrors: CaptureErrors = async (opts = {}) => {
+      const captureErrors: CaptureErrors = (opts = {}) => {
         knownOptions("captureErrors", opts, CAPTURE_ERRORS_OPTIONS);
         const errors: string[] = [];
-        await send("Runtime.enable");
         on("Runtime.exceptionThrown", (event) => {
           const details = event.exceptionDetails;
           const text =
@@ -2008,6 +2056,9 @@ export async function runProbe<T = unknown>(
             }
           );
         }
+        // Sent synchronously on the ordered CDP WebSocket ahead of any later
+        // goto()/evaluate(), so callers work with or without `await`.
+        runtimeEnable ??= send("Runtime.enable").catch(() => {});
         return errors;
       };
       const resolvePointerTarget = async <A extends unknown[]>(
@@ -2229,7 +2280,10 @@ export async function runProbe<T = unknown>(
         for (const fn of [...disposers]) fn();
         network.dispose();
       };
-      return { page, dispose };
+      const flush = async () => {
+        if (runtimeEnable) await within(runtimeEnable, 500);
+      };
+      return { page, dispose, flush };
     };
 
     const main = await bindPage(targetId, sessionId, Boolean(personal));
@@ -2242,13 +2296,16 @@ export async function runProbe<T = unknown>(
         url: "about:blank",
       });
       openTabs.add(tab);
+      let flushTab: (() => Promise<void>) | undefined;
       try {
         const { sessionId } = await attach(client, tab.targetId);
         tab.sessionId = sessionId;
         const bound = await bindPage(tab.targetId, sessionId, false, true);
         tab.dispose = bound.dispose;
+        flushTab = bound.flush;
         return await fn(calls.follow(bound.page, "tab."));
       } finally {
+        await flushTab?.();
         openTabs.delete(tab);
         await closeTab(client, tab);
       }
@@ -2294,6 +2351,7 @@ export async function runProbe<T = unknown>(
       }
       throw error;
     } finally {
+      await main.flush();
       closing = true;
       main.dispose();
       if (!personal)
